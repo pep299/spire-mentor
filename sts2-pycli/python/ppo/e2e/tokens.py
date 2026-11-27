@@ -605,12 +605,7 @@ def bosses_beaten(fm: dict[str, Any], in_combat: bool) -> int:
 
 def _cur_row(fm: dict[str, Any]) -> int:
     cc = fm.get("current_coord")
-    if cc:
-        return int(cc["row"])
-    rows = fm.get("rows") or []
-    if rows and any(n.get("type") == "Ancient" and n.get("row") == 0 for n in rows[0]):
-        return 0
-    return -1
+    return int(cc["row"]) if cc else -1
 
 
 def _boss_row(fm: dict[str, Any]) -> int:
@@ -1508,10 +1503,21 @@ def _map_body(
     nodes = _map_nodes(fm)
     boss_row = _boss_row(fm)
     route = _route(nodes, boss_row)
-    cur_row = _cur_row(fm)
-    nxt = {int(a["col"]) for a in moves if a.get("action") == "move"}
-    start = [(col, cur_row + 1) for col in sorted(nxt) if (col, cur_row + 1) in nodes]
+    cur = fm.get("current_coord")
+    if not cur:
+        # An act's first move (GH #1616): no node is current yet and the moves
+        # are the start node's children (`next_map_children_cols`), so the
+        # player stands on the start node, the one node of row 0.
+        row0 = [k for k in nodes if k[1] == 0]
+        if len(row0) == 1:
+            cur = {"col": row0[0][0], "row": 0}
+    cur_row = int(cur["row"]) if cur else -1
+    if cur and (int(cur["col"]), cur_row) in nodes:
+        start = _kids(nodes[int(cur["col"]), cur_row])
+    else:
+        start = [k for k in nodes if k[1] == cur_row + 1]
     paths = _paths_through(nodes, start)
+    nxt = {int(a["col"]) for a in moves if a.get("action") == "move"}
     cone = sorted(paths, key=lambda k: (k[1], k[0]))[: CT.MAX_MAPNODES]
     for k in cone:
         n = nodes[k]

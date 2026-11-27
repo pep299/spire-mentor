@@ -113,6 +113,7 @@ fn a_stomp_shaved_below_zero_stays_free_under_borrowed_time() {
         .expect("Stomp in the discard");
     let m = card.as_object_mut().expect("card dict");
     m.remove("cost_mods");
+    m.remove("local_cost");
     for (k, v) in [
         ("cost_override", 0),
         ("base_cost", 0),

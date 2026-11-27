@@ -425,26 +425,11 @@ fn static_of<'c>(cache: &'c mut TokCache, run: &Run<'_>) -> &'c std::sync::Arc<S
 }
 
 fn cur_row(fm: &Value) -> i64 {
-    if let Some(row) = get(fm, "current_coord")
+    get(fm, "current_coord")
         .filter(|c| truthy(c))
         .and_then(|c| get(c, "row"))
         .and_then(py_int)
-    {
-        return row;
-    }
-    let starts_at_ancient = list_or_empty(fm, "rows").first().is_some_and(|row| {
-        row.as_array().is_some_and(|nodes| {
-            nodes.iter().any(|node| {
-                get(node, "type").and_then(Value::as_str) == Some("Ancient")
-                    && get(node, "row").and_then(py_int) == Some(0)
-            })
-        })
-    });
-    if starts_at_ancient {
-        0
-    } else {
-        -1
-    }
+        .unwrap_or(-1)
 }
 
 fn boss_row(fm: &Value) -> i64 {
@@ -1730,19 +1715,26 @@ fn map_body(buf: &mut Buf, fm: &Value, moves: &[Value]) -> BTreeMap<i64, [f64; 8
     let mn = map_nodes(fm);
     let br = boss_row(fm);
     let rt = route(&mn, br);
-    let cr = cur_row(fm);
-    let mut nxt: Vec<i64> = moves
-        .iter()
-        .filter(|a| get(a, "action").and_then(Value::as_str) == Some("move"))
-        .filter_map(|a| get(a, "col").and_then(py_int))
-        .collect();
-    nxt.sort_unstable();
-    nxt.dedup();
-    let start: Vec<Coord> = nxt
-        .iter()
-        .map(|&col| (col, cr + 1))
-        .filter(|k| mn.nodes.contains_key(k))
-        .collect();
+    let cur = get(fm, "current_coord").filter(|c| truthy(c));
+    let mut cr = cur
+        .and_then(|c| get(c, "row"))
+        .and_then(py_int)
+        .unwrap_or(-1);
+    let mut cur_key = cur.map(|c| (get(c, "col").and_then(py_int).unwrap_or(0), cr));
+    if cur.is_none() {
+        // An act's first move (GH #1616): no node is current yet and the
+        // moves are the start node's children (`next_map_children_cols`),
+        // so the player stands on the start node, the one node of row 0.
+        let row0: Vec<Coord> = mn.order.iter().copied().filter(|k| k.1 == 0).collect();
+        if let [k] = row0[..] {
+            cr = 0;
+            cur_key = Some(k);
+        }
+    }
+    let start: Vec<Coord> = match cur_key.and_then(|k| mn.nodes.get(&k)) {
+        Some(n) => kids(n),
+        None => mn.order.iter().copied().filter(|k| k.1 == cr + 1).collect(),
+    };
     // _paths_through
     let mut cnt: BTreeMap<Coord, i64> = BTreeMap::new();
     for k in &start {
@@ -1763,6 +1755,11 @@ fn map_body(buf: &mut Buf, fm: &Value, moves: &[Value]) -> BTreeMap<i64, [f64; 8
             }
         }
     }
+    let nxt: Vec<i64> = moves
+        .iter()
+        .filter(|a| get(a, "action").and_then(Value::as_str) == Some("move"))
+        .filter_map(|a| get(a, "col").and_then(py_int))
+        .collect();
     let mut cone: Vec<Coord> = cnt.keys().copied().collect();
     cone.sort_by_key(|k| (k.1, k.0));
     cone.truncate(MAX_MAPNODES);

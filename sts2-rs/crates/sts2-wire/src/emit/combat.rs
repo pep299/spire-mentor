@@ -1925,9 +1925,15 @@ pub fn pending_choice_to_value(pc: &PendingChoice, state: &CombatState) -> Value
     // `type` is always `"card_select"` for byte-equality with the
     // Python bridge payload (Python has one PendingCardChoice class).
     set(&mut d, "type", "card_select");
-    // `kind` is the Rust-side discriminant — see
-    // [`choice_kind_python_name`] for the variant→string table.
-    set(&mut d, "kind", choice_kind_python_name(pc.kind));
+    let kind = if pc.kind == sts2_core::ChoiceKind::AddFromRandomDrawSubset {
+        // Keep the established model input for Seeker Strike and expose its
+        // sampling rule separately to Lab's public choice replay.
+        set(&mut d, "random_draw_subset", true);
+        sts2_core::ChoiceKind::AddFromDrawByType
+    } else {
+        pc.kind
+    };
+    set(&mut d, "kind", choice_kind_python_name(kind));
     let cards_list: Vec<Value> = pc
         .options
         .iter()

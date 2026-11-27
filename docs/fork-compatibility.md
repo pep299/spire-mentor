@@ -1,6 +1,6 @@
 # fork固有の接続契約
 
-上流の比較基準は `tfriedel/spire-mentor@66979787`。
+上流の比較基準は `tfriedel/spire-mentor@a7d5f4d2`。
 ゲーム挙動の修正と、既存クライアントの入力形式を受ける互換処理を区別する。
 
 ## 現行Labへの互換処理
@@ -16,21 +16,19 @@
 | `normalize_public_cards` / `open_generated_choice` | 公開された候補の属性照合・生成候補の投入 | 上流APIで費用・強化・付与効果を含む同じ候補を表現できる接続へ移す |
 | `resolve_public_choice` | 公開された複数選択の一括確定 | 上流の選択継続APIへ移し、枚数・重複・範囲の検査を維持する |
 | `open_relic_start_choice` | `policy.py` の戦闘開始時のレリック選択 | 上流の開始処理の保持・再開へ移し、選択後の残りの開始効果が一度だけ実行されることを確認する |
-| `add_from_random_draw_subset` | `nested_combat.py::align_choice` のSeeker Strike候補照合 | 上流の選択種別・候補位置表現で、公開された部分集合を照合する |
+| `random_draw_subset` と注入時の `add_from_random_draw_subset` | `nested_combat.py::align_choice` のSeeker Strike候補照合 | 上流の選択種別・候補位置表現で、公開された部分集合を照合する |
 
 移行前にAPIだけを削除すると、現行Labの呼び出しは動作しない。
-上流そのものを現行Labの106テストへ接続すると、API不足と候補置換のエラー時契約の違いで16件が失敗する。
+上流 `66979787` を当時のLabの106テストへ接続した比較では、API不足と候補置換のエラー時契約の違いで16件が失敗した。
 これは上流の戦闘処理が誤っていることを示す結果ではない。
 
 費用形式の移行:
 <https://github.com/pep299/sts2-agent-lab/issues/37>
 
-## 再現可能なマップ入力の修正
+## Ancient直後のマップ入力
 
-E2Eのトークン生成で、Ancient直後の行判定と合法な移動先を反映する。
-回帰テストは `sts2-pycli/tests/e2e/test_map_legal_next.py`。
-保存した公開マップには合法な次の移動先が3つあるが、上流は `N_NEXT` を1つしか生成せず、修正後は3つになる。
-同じ入力計算をPythonとRustで使う。
+上流の GH #1616 対応で、Ancient直後の合法な移動先3つが `N_NEXT` に反映される。
+保存した公開マップを使う `sts2-pycli/tests/e2e/test_map_legal_next.py` で確認する。
 
 ## 運用上の差分
 
