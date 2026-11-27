@@ -212,8 +212,10 @@ pub fn card_from_dict(
     d: &Bound<'_, PyDict>,
     uid: sts2_core::CardUid,
     path: &str,
+    version: sts2_core::GameVersion,
 ) -> PyResult<sts2_core::cards::Card> {
-    sts2_wire::state_dict::card_from_wire(&PyWire::from_dict(d), uid, path).map_err(wire_err)
+    sts2_wire::state_dict::card_from_wire(&PyWire::from_dict(d), uid, path, version)
+        .map_err(wire_err)
 }
 
 /// Translate one wire-dict intent into a Rust [`Intent`] value.
@@ -1981,6 +1983,27 @@ mod tests {
         assert!(any.iter().any(|s| s == "AIM"));
         assert!(any.iter().any(|s| s == "ONE_FOR_ALL"));
         assert!(all.iter().all(|s| any.contains(s)));
+    }
+
+    #[test]
+    fn the_any_kinds_add_the_later_builds_content() {
+        // A v0.113.0 e2e lane (GH #1535) appends these to its vocabulary:
+        // each `_any` kind is its frozen kind plus the v0.113.0-only ids.
+        for (frozen, any, later) in [
+            ("relic_id", "relic_any", "OBSIDIAN_VICE"),
+            ("potion", "potion_any", "BOTTLED_SONG"),
+            ("event", "event_any", "WuppyInTrouble"),
+            ("monster", "monster_any", "Wuppy"),
+        ] {
+            let base = list_registry_names_impl(frozen).unwrap();
+            let all = list_registry_names_impl(any).unwrap();
+            assert!(!base.iter().any(|s| s == later), "{frozen} has {later}");
+            assert!(all.iter().any(|s| s == later), "{any} lacks {later}");
+            assert!(
+                base.iter().all(|s| all.contains(s)),
+                "{any} drops a {frozen} name"
+            );
+        }
     }
 
     #[test]

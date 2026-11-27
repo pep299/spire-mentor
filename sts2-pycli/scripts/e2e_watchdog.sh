@@ -86,16 +86,22 @@ read_kv() {
 LANE_ENV=()
 read_kv "$SAVE/lane.env" LANE_ENV
 for kv in "${LANE_ENV[@]}"; do export "${kv?}"; done
-LEARNER_ENV=()
-read_kv "$SAVE/lane.learner_env" LEARNER_ENV
-LANE_ARGS=()
-if [[ -f $SAVE/lane.args ]]; then
-  while IFS= read -r line || [[ -n $line ]]; do
-    line=${line%$'\r'}
-    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
-    LANE_ARGS+=("$line")
-  done <"$SAVE/lane.args"
-fi
+# lane.args and lane.learner_env into LANE_ARGS and LEARNER_ENV. Read again
+# before every learner start, so a fix to either reaches the next restart, a
+# crash restart included; lane.env (python, pin, limits) is read once.
+read_learner_config() {
+  LEARNER_ENV=()
+  read_kv "$SAVE/lane.learner_env" LEARNER_ENV
+  LANE_ARGS=()
+  if [[ -f $SAVE/lane.args ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=${line%$'\r'}
+      [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+      LANE_ARGS+=("$line")
+    done <"$SAVE/lane.args"
+  fi
+}
+read_learner_config
 
 # Resolve the venv directory but not the interpreter symlink itself: a venv's
 # bin/python links to the base interpreter, and following it drops the venv.
@@ -131,6 +137,7 @@ LENV=(
 )
 [[ -n $PIN ]] && LENV+=("STS2_WHEEL_PIN=$PIN")
 while IFS= read -r kv; do [[ -n $kv ]] && LENV+=("$kv"); done <<<"$LANE_DEFAULTS"
+LENV_BASE=("${LENV[@]}")
 LENV+=("${LEARNER_ENV[@]}")
 
 # Nobody edits a running worktree (plan section 8 Deploy).
@@ -164,6 +171,39 @@ isleep() {
   wait "$s" 2>/dev/null
   kill "$s" 2>/dev/null
   wait "$s" 2>/dev/null
+}
+
+# Run a rule call (`wdpy ARGS`) in the background and wait for it, so a
+# trapped signal cuts the wait short. Bash runs a trap only after the
+# foreground child returns, so a call that stalls under load (a slow import, a
+# lock) would hold a stop for as long as it hangs (GH #1450). Sets WDOUT to its
+# stdout and returns its status, or 255 when a stop request arrived first (the
+# call is then terminated and its answer dropped).
+WDOUT=""
+wdpy_bg() {
+  local out=$SAVE/ops/wdpy.out pid rc rc2
+  WDOUT=""
+  # A simple command: the background child execs Python, so $! is Python.
+  PYTHONPATH="$ROOT/python" "$PY" -m ppo.e2e.watchdog "$@" >"$out" &
+  pid=$!
+  while :; do
+    wait "$pid" 2>/dev/null
+    rc=$?
+    if ((rc > 128)); then
+      if kill -0 "$pid" 2>/dev/null; then
+        [[ -z $STOP_REQ ]] && continue # some other trapped signal
+        kill -TERM "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        return 255
+      fi
+      wait "$pid" 2>/dev/null # it exited while the trap ran
+      rc2=$?
+      ((rc2 != 127)) && rc=$rc2
+    fi
+    break
+  done
+  WDOUT=$(<"$out")
+  return "$rc"
 }
 
 LPID="" RC=0 SINCE=0
@@ -212,7 +252,16 @@ rotate_learner_log() {
 }
 
 start_learner() { # RESUME OFFSET
-  local resume=$1 offset=$2 cmd=()
+  local resume=$1 offset=$2 cmd=() before="${LANE_ARGS[*]}|${LEARNER_ENV[*]}"
+  # A malformed file (read_kv dies) keeps the config the last start used.
+  if (read_learner_config) 2>>"$WDLOG"; then
+    read_learner_config
+    LENV=("${LENV_BASE[@]}" "${LEARNER_ENV[@]}")
+    [[ "${LANE_ARGS[*]}|${LEARNER_ENV[*]}" == "$before" ]] ||
+      log "lane.args or lane.learner_env changed: this start uses the new ones"
+  else
+    log "lane.args or lane.learner_env unreadable: this start keeps the last ones"
+  fi
   if ((${#CUSTOM[@]})); then
     cmd=("${CUSTOM[@]}")
   else
@@ -235,7 +284,7 @@ start_learner() { # RESUME OFFSET
 # Poll the learner until it exits or a rule acts. Sets OUTCOME (exit, signal,
 # stop, stall, nan), RC, STOP_CODE and NAN_AT.
 supervise() {
-  local verdict v1 v2 fails=0
+  local verdict v1 v2 rc fails=0
   OUTCOME="" STOP_CODE=0 NAN_AT=-1
   while :; do
     isleep "$WD_POLL_S"
@@ -250,11 +299,20 @@ supervise() {
       OUTCOME=exit
       return
     fi
-    if ! verdict=$(wdpy tick "$SAVE" --since "$SINCE" --pid "$LPID"); then
+    wdpy_bg tick "$SAVE" --since "$SINCE" --pid "$LPID"
+    rc=$?
+    if ((rc == 255)) && [[ -n $STOP_REQ ]]; then
+      log "SIG$STOP_REQ during a tick: stopping the learner"
+      stop_learner "$WD_STOP_GRACE_MS"
+      OUTCOME=signal
+      return
+    fi
+    if ((rc != 0)); then
       fails=$((fails + 1))
       log "tick failed ($fails in a row); the learner runs on"
       continue
     fi
+    verdict=$WDOUT
     fails=0
     read -r v1 v2 _ <<<"$verdict"
     case $v1 in

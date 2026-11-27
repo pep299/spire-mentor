@@ -161,10 +161,13 @@ h1, h2, h3 { font-family: var(--display); font-weight: 700; line-height: 1.12; t
 h1 { font-size: clamp(2.3rem, 5.2vw, 3.6rem); margin: 0 0 1.1rem; max-width: 22ch; }
 h2 { font-size: clamp(1.7rem, 3.2vw, 2.25rem); margin: 0 0 1.1rem; }
 h3 { font-size: 1.28rem; margin: 2.25rem 0 0.6rem; }
+h4 { font-family: var(--display); font-weight: 700; font-size: 1.12rem; margin: 1.5rem 0 0.4rem; }
 p, li { text-wrap: pretty; }
 p { max-width: 70ch; margin: 0 0 1rem; }
 .lede { font-size: clamp(1.1rem, 1.6vw, 1.25rem); line-height: 1.6; color: var(--muted); max-width: 60ch; }
 .note { font-size: 0.92rem; color: var(--muted); }
+.archive-banner { margin: 0 0 1.5rem; padding: 0.8rem 1rem; border: 1px solid var(--accent, #d9a441); border-left-width: 4px; border-radius: 8px; font-size: 0.95rem; }
+.archive-banner a { white-space: nowrap; }
 main ol { max-width: 70ch; padding-left: 1.3rem; }
 main ol li { margin: 0.4rem 0; }
 main ol li::marker { color: var(--accent); font-weight: 650; }

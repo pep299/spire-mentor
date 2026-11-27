@@ -70,9 +70,9 @@ public class SimCombatHandler : IRoomHandler, IHandler
             ct.ThrowIfCancellationRequested();
 
             await WaitHelper.Until(
-                () => IsPlayerInPlayPhase(player) || !CombatManager.Instance.IsInProgress,
+                () => IsPlayerInPlayPhase(player) || CombatManager.Instance.IsOverOrEnding,
                 ct, PlayPhaseWait, $"Player turn {turn} never reached the play phase");
-            if (!CombatManager.Instance.IsInProgress)
+            if (CombatManager.Instance.IsOverOrEnding)
                 break;
 
             SimAutoSlayer.CurrentWatchdog?.Reset($"Combat turn {turn}");
@@ -82,7 +82,7 @@ public class SimCombatHandler : IRoomHandler, IHandler
 
             // Only reachable at the per-turn action cap: the agent never said
             // end_turn, but the turn has to finish somehow.
-            if (!agentEndedTurn && IsPlayerInPlayPhase(player) && CombatManager.Instance.IsInProgress)
+            if (!agentEndedTurn && IsPlayerInPlayPhase(player) && !CombatManager.Instance.IsOverOrEnding)
             {
                 Logger.Log($"[SimCombat] Turn {turn}: {ActionCapPerTurn}-action cap reached, forcing end turn");
                 SimAdvisor.EndTurnAsAi(player);
@@ -97,14 +97,22 @@ public class SimCombatHandler : IRoomHandler, IHandler
 
     /// <summary>
     /// Asks the agent for actions until it ends the turn, the action cap is
-    /// hit, or the player drops out of the play phase. Returns whether the
-    /// agent itself ended the turn. Rejected / errored replies still count as
-    /// an action so a misbehaving agent cannot spin the turn forever.
+    /// hit, the player drops out of the play phase, or the combat is over or
+    /// ending. Returns whether the agent itself ended the turn. Rejected /
+    /// errored replies still count as an action so a misbehaving agent cannot
+    /// spin the turn forever.
+    ///
+    /// <c>IsOverOrEnding</c>, not <c>IsInProgress</c>: a death only marks the
+    /// loss pending (<c>CombatManager.LoseCombat</c>), and the combat stays in
+    /// progress while the play that killed the player finishes. The dead
+    /// player was asked for another move (GH #1287, Ironclad A10 seed 1000:
+    /// Cascade played Blood Wall+ at 1 HP).
     /// </summary>
     private async Task<bool> RunTurnDecisionsAsync(Player player, int turn, CancellationToken ct)
     {
         int actionsTaken = 0;
-        while (actionsTaken < ActionCapPerTurn && IsPlayerInPlayPhase(player))
+        while (actionsTaken < ActionCapPerTurn && IsPlayerInPlayPhase(player)
+            && !CombatManager.Instance.IsOverOrEnding)
         {
             ct.ThrowIfCancellationRequested();
 
@@ -834,6 +842,11 @@ public class SimCombatHandler : IRoomHandler, IHandler
                 // (Unmovable), which a rebuilt board cannot recount (GH #989).
                 ["cards_exhausted_this_turn"] = SimCombatLog.CardsExhaustedThisTurn(creature),
                 ["card_block_gains_this_turn"] = SimCombatLog.CardBlockGainsThisTurn(creature),
+                // Memento Mori's discards, Murder's draws and Supermassive's
+                // generated cards, the host's keys (GH #1906).
+                ["discards_this_turn"] = SimCombatLog.DiscardsThisTurn(creature),
+                ["cards_drawn_this_combat"] = SimCombatLog.CardsDrawnThisCombat(creature),
+                ["cards_generated_this_combat"] = SimCombatLog.CardsGeneratedThisCombat(creature),
                 // TurnNumber - RoundNumber: the turn-number gates read the
                 // turn, and a rebuilt board otherwise sets it to the round.
                 ["extra_turns_taken_this_combat"] = ExtraTurnsTakenThisCombat(pcs, combatState),
@@ -894,6 +907,13 @@ public class SimCombatHandler : IRoomHandler, IHandler
                 ["room_type"] = runState?.CurrentRoom?.RoomType.ToString() ?? "Combat",
                 ["allies"] = SerializeAllies(player, runState, foes),
             };
+
+            // The fight's encounter (ModelId.Entry, e.g. "TUNNELER_WEAK"): the
+            // Instinct student reads it, and without it the advice can differ
+            // from the net's own play (GH #1197).
+            string? encounterId = combatState?.Encounter?.Id?.Entry;
+            if (!string.IsNullOrEmpty(encounterId))
+                state["encounter_id"] = encounterId;
 
             SimStateExtractor.ApplyEnvelope(state, runState, player);
             return state;
@@ -964,6 +984,9 @@ public class SimCombatHandler : IRoomHandler, IHandler
                     ["cards_exhausted_this_combat"] = SimCombatLog.CardsExhaustedThisCombat(c),
                     ["cards_exhausted_this_turn"] = SimCombatLog.CardsExhaustedThisTurn(c),
                     ["card_block_gains_this_turn"] = SimCombatLog.CardBlockGainsThisTurn(c),
+                    ["discards_this_turn"] = SimCombatLog.DiscardsThisTurn(c),
+                    ["cards_drawn_this_combat"] = SimCombatLog.CardsDrawnThisCombat(c),
+                    ["cards_generated_this_combat"] = SimCombatLog.CardsGeneratedThisCombat(c),
                     ["extra_turns_taken_this_combat"] = ExtraTurnsTakenThisCombat(
                         pcs, CombatManager.Instance.DebugOnlyGetState()),
                     // Their belt, slot by slot as ours is: a replay plays a

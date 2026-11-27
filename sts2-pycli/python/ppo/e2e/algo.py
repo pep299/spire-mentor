@@ -78,6 +78,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from .contracts import COMBAT_DTYPES
 from .schedules import (
     DEFAULT,
     Clocks,
@@ -92,6 +93,8 @@ __all__ = [
     "ACTOR_COMBAT_TEACHER",
     "ACTOR_RUN_TEACHER",
     "ACTOR_STUDENT",
+    "ADV_FILTER_EWMA",
+    "ADV_FILTER_MODES",
     "ADV_MIN_ROWS",
     "CELL_NONE",
     "COLUMNS",
@@ -107,6 +110,7 @@ __all__ = [
     "LossOut",
     "LossRows",
     "Returns",
+    "adv_filter_keep",
     "clip_and_step",
     "compute_returns",
     "entropy_by_type",
@@ -462,6 +466,46 @@ def compute_returns(
     )
 
 
+#: `Cfg.adv_filter`'s values.
+ADV_FILTER_MODES = ("off", "pi", "pi+v")
+#: The weight of an iteration's max |advantage| in the filter's running maximum
+#: (Gigaflow's beta, arXiv 2502.03349 appendix C).
+ADV_FILTER_EWMA = 0.25
+#: `Cfg.adv_filter_beta_cap`'s default: the most the rescale multiplies a type's
+#: entropy coefficient by.
+ADV_FILTER_BETA_CAP = 4.0
+
+
+def adv_filter_keep(
+    adv: np.ndarray,
+    trained: np.ndarray,
+    a_max_prev: float | None,
+    *,
+    frac: float,
+    ewma: float = ADV_FILTER_EWMA,
+) -> tuple[np.ndarray, float, float]:
+    """Gigaflow's advantage filter (GH #1538): ``(keep, a_max, eta)``.
+
+    ``a_max`` is the running maximum of |raw advantage| over an iteration's trained
+    rows: the iteration's own maximum the first time (``a_max_prev`` None), then
+    ``(1 - ewma) * a_max_prev + ewma * max``. ``eta = frac * a_max``, and ``keep``
+    marks the trained rows with |advantage| >= eta. An iteration without a trained
+    row keeps ``a_max_prev``.
+    """
+    tr = np.asarray(trained, bool)
+    a = np.abs(np.asarray(adv, np.float64))
+    if not tr.any():
+        return np.zeros(len(tr), bool), (math.nan if a_max_prev is None else a_max_prev), math.nan
+    if not np.isfinite(a[tr]).all():
+        raise ValueError("advantages of trained rows must be finite")
+    top = float(a[tr].max())
+    a_max = top if a_max_prev is None else (1.0 - ewma) * float(a_max_prev) + ewma * top
+    eta = float(frac) * a_max
+    keep = tr.copy()
+    keep[tr] = a[tr] >= eta
+    return keep, a_max, eta
+
+
 def explained_variance(target: np.ndarray, values: np.ndarray, mask: np.ndarray) -> float:
     """1 - Var(target - V) / Var(target) over ``mask`` rows (NaN for fewer than 2)."""
     m = np.asarray(mask, bool)
@@ -773,6 +817,14 @@ class LossCfg:
     is_clamp: float = 2.0  # max of the IS weight π_prox / π_behav
     dual_clip: float = 3.0  # dual-clip c for negative advantages
     vf_coef: float = 0.5  # value loss = vf_coef · (V - target)²
+    # The value-loss coefficient of run (out-of-combat) rows; None: `vf_coef`. Run rows
+    # are about 12% of a lane's rows, so their critic gets that share of the value
+    # gradient; this weights them on their own. Stats keep `vf_coef` on every row.
+    vf_coef_run: float | None = None
+
+
+#: `LossRows` columns that may be None.
+_OPTIONAL_ROWS = ("teacher", "floor_p", "floor_w")
 
 
 @dataclass(eq=False)
@@ -783,6 +835,8 @@ class LossRows:
     the value target; both may be NaN outside ``pi`` and ``v``. ``beta`` and
     ``ks`` are `IterSchedule.beta_rows` / `ks_rows`. ``teacher`` is [B, A]
     (`pad_ragged`), NaN on rows without a teacher; None when no row has one.
+    ``floor_p`` is `IterSchedule.floor_rows` and ``floor_w`` its coefficient per
+    row; None when the floor is off.
     """
 
     n_classes: torch.Tensor  # int64
@@ -797,6 +851,10 @@ class LossRows:
     ks: torch.Tensor  # float32: teacher-term weight λ_KS
     dtype: torch.Tensor  # int64: decision type
     teacher: torch.Tensor | None = None  # float32 [B, A]
+    # GH #1541's probability floor: p per row (0 = none) and its coefficient.
+    # None (both): no row is floored.
+    floor_p: torch.Tensor | None = None  # float32
+    floor_w: torch.Tensor | None = None  # float32
 
     @classmethod
     def from_numpy(cls, device: Any = "cpu", **cols: Any) -> LossRows:
@@ -812,7 +870,7 @@ class LossRows:
         for k in cls.__dataclass_fields__:
             x = cols.get(k)
             if x is None:
-                if k != "teacher":
+                if k not in _OPTIONAL_ROWS:
                     raise KeyError(f"missing loss column {k!r}")
                 out[k] = None
                 continue
@@ -847,6 +905,19 @@ class LossOut:
     denom: float
 
 
+_COMBAT_IDS: dict[str, torch.Tensor] = {}
+
+
+def _combat_ids(device: torch.device) -> torch.Tensor:
+    """`contracts.COMBAT_DTYPES` as an int64 tensor on `device` (cached)."""
+    key = str(device)
+    t = _COMBAT_IDS.get(key)
+    if t is None:
+        t = torch.tensor(sorted(COMBAT_DTYPES), dtype=torch.int64, device=device)
+        _COMBAT_IDS[key] = t
+    return t
+
+
 def ppo_losses(
     logits: torch.Tensor | None,
     value: torch.Tensor,
@@ -864,13 +935,17 @@ def ppo_losses(
     ``rows.v`` count). The summed gradients of all chunks and ranks are then
     the gradient of the minibatch mean.
 
-    - value: ``vf_coef · (V - target)²`` on ``v`` rows, no value clipping;
+    - value: ``vf_coef · (V - target)²`` on ``v`` rows, no value clipping
+      (``vf_coef_run`` instead on run rows when it is set; the value stats keep
+      ``vf_coef`` on every row, so they compare across settings);
     - PPO (``pi`` rows): ratio = π_θ/π_prox clipped at ``clip``, times the IS
       weight π_prox/π_behav clamped at ``is_clamp``, dual-clipped at
       ``dual_clip · A`` for A < 0;
     - entropy bonus (``pi`` rows): β · H / log(n_classes) over merged classes;
     - teacher term (``v`` rows with ks > 0 and a teacher):
       λ_KS · KL(π_T ‖ π_S). Its gradient equals the U0 cross-entropy H(π_T, π_S).
+    - probability floor (``pi`` rows with floor_p > 0, GH #1541):
+      floor_w · Σ_a max(0, log floor_p − log π(a)) over the row's classes.
 
     ``policy_on=False`` (V-warm) returns the value loss only; ``logits`` may
     then be None. Rows outside ``v`` are inert: their inputs (logits, value and
@@ -888,12 +963,22 @@ def ppo_losses(
     vt = torch.where(v_m, value.float(), zero)
     tgt = torch.where(v_m, rows.target.float(), zero)
     vmf = v_m.float()
-    vl_rows = cfg.vf_coef * (vt - tgt) ** 2 * vmf
-    vloss = vl_rows.sum() / denom
+    sq = (vt - tgt) ** 2 * vmf
+    vl_rows = cfg.vf_coef * sq
+    if cfg.vf_coef_run is None:
+        vloss = vl_rows.sum() / denom
+    else:
+        combat = torch.isin(rows.dtype.long(), _combat_ids(rows.dtype.device))
+        coef = torch.where(combat, cfg.vf_coef, float(cfg.vf_coef_run))
+        vloss = (coef * sq).sum() / denom
     st: dict[str, torch.Tensor] = {
         "n_v": vmf.sum().detach(),
         "vloss": vl_rows.sum().detach(),
     }
+    with torch.no_grad():  # the value loss per decision type (stats only)
+        dv = torch.where(v_m, rows.dtype.long(), torch.zeros_like(rows.dtype.long()))
+        st["n_v_t"] = torch.zeros(n_types, device=vt.device).index_add_(0, dv, vmf)
+        st["vloss_t"] = torch.zeros(n_types, device=vt.device).index_add_(0, dv, vl_rows)
     if not policy_on:
         return LossOut(vloss, st, denom)
     if logits is None:
@@ -958,7 +1043,20 @@ def ppo_losses(
     tkf = t_ok.float()
     ks_rows = ks_w * kl_rows * tkf
 
-    loss = vloss + (pl_rows.sum() - eb_rows.sum() + ks_rows.sum()) / denom
+    # Probability floor: a hinge on log π of each class below floor_p.
+    if rows.floor_p is not None and rows.floor_w is not None:
+        fp = torch.where(pi_m, rows.floor_p.float(), zero)
+        fw = torch.where(pi_m, rows.floor_w.float(), zero)
+        f_on = (fp > 0) & (fw > 0)
+        gap = (torch.log(fp.clamp_min(1e-30))[:, None] - lp_all).clamp_min(0.0)
+        gap = torch.where(cmask & f_on[:, None], gap, torch.zeros_like(gap))
+        fl_rows = fw * gap.sum(-1)
+        fl_below = (gap > 0).float().sum(-1)
+        flf = f_on.float()
+    else:
+        fl_rows = fl_below = flf = zero
+
+    loss = vloss + (pl_rows.sum() - eb_rows.sum() + ks_rows.sum() + fl_rows.sum()) / denom
 
     with torch.no_grad():
         k3 = (ratio - 1.0) - d  # KL(π_prox ‖ π_θ) estimate at the taken action
@@ -980,6 +1078,12 @@ def ppo_losses(
                 "ks_kl": (kl_rows * tkf).sum(),
                 "ks_ce": (ce_rows * tkf).sum(),
                 "ks_loss": ks_rows.sum(),
+                # The teacher term per type bin (the trained rows' bins, like vloss_t).
+                "n_ks_t": torch.zeros(n_types, device=vt.device).index_add_(0, dv, tkf),
+                "ks_kl_t": torch.zeros(n_types, device=vt.device).index_add_(0, dv, kl_rows * tkf),
+                "n_fl": flf.sum(),
+                "fl_loss": fl_rows.sum(),
+                "fl_below": fl_below.sum(),
                 "n_pi_t": torch.zeros(n_types, device=vt.device).index_add_(0, dt, pim),
                 "ent_t": torch.zeros(n_types, device=vt.device).index_add_(0, dt, h * pim),
                 "kl_t": torch.zeros(n_types, device=vt.device).index_add_(0, dt, k3 * pim),
@@ -992,7 +1096,9 @@ def stats_means(sums: Mapping[str, Any]) -> dict[str, Any]:
     """Means of `ppo_losses` stats summed over chunks, minibatches and ranks.
 
     Scalar sums are divided by their row counts (n_v, n_pi or n_ks); the
-    per-type vectors (``*_t``) by n_pi_t, NaN where a type had no rows.
+    per-type vectors (``*_t``) by n_pi_t (``vloss_t`` by n_v_t, ``ks_kl_t`` by
+    n_ks_t), NaN where a type
+    had no rows.
     """
 
     def f(x: Any) -> np.ndarray:
@@ -1012,7 +1118,11 @@ def stats_means(sums: Mapping[str, Any]) -> dict[str, Any]:
     for k in ("ks_kl", "ks_ce", "ks_loss"):
         if k in sums:
             out[k] = float(f(sums[k]) / n_ks) if n_ks > 0 else math.nan
-    for k in ("n_v", "n_pi", "n_ks", "n_ks_missing"):
+    n_fl = f(sums.get("n_fl", 0.0))
+    for k in ("fl_loss", "fl_below"):
+        if k in sums:
+            out[k] = float(f(sums[k]) / n_fl) if n_fl > 0 else math.nan
+    for k in ("n_v", "n_pi", "n_ks", "n_ks_missing", "n_fl"):
         if k in sums:
             out[k] = int(f(sums[k]))
     if "n_pi_t" in sums:
@@ -1022,6 +1132,16 @@ def stats_means(sums: Mapping[str, Any]) -> dict[str, Any]:
                 if k in sums:
                     out[k] = np.where(cnt > 0, f(sums[k]) / cnt, np.nan)
         out["n_pi_t"] = cnt
+    if "n_ks_t" in sums and "ks_kl_t" in sums:  # per type over the teacher-term rows
+        cnt = f(sums["n_ks_t"])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out["ks_kl_t"] = np.where(cnt > 0, f(sums["ks_kl_t"]) / cnt, np.nan)
+        out["n_ks_t"] = cnt
+    if "n_v_t" in sums and "vloss_t" in sums:  # per type over the value rows (n_v_t)
+        cnt = f(sums["n_v_t"])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out["vloss_t"] = np.where(cnt > 0, f(sums["vloss_t"]) / cnt, np.nan)
+        out["n_v_t"] = cnt
     return out
 
 
@@ -1217,28 +1337,46 @@ def param_groups(
     *,
     lr_trunk: float = DEFAULT.lr_trunk,
     lr_value: float = DEFAULT.lr_value,
+    lr_input: float | None = None,
+    input_roots: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """Two AdamW groups by parameter-name prefix: "trunk" (everything else) and "value".
+    """AdamW groups by parameter name: "trunk" (everything else) and "value".
 
     The trunk side is the ID table, stems, trunk and policy heads; the value
     module's parameters are those whose name starts with a ``value_prefixes``
-    entry. Every trainable parameter lands in exactly one group (shared tensors
-    once, under their first name). Each group keeps its ``base_lr`` for `set_lr`.
+    entry. With ``lr_input`` set, a third group "input" comes first: the
+    parameters whose top-level name (the part before the first ".") is in
+    ``input_roots`` (`ppo.e2e.net.INPUT_ROOTS`), split off the trunk side. Every
+    trainable parameter lands in exactly one group (shared tensors once, under
+    their first name). Each group keeps its ``base_lr`` for `set_lr`.
     """
     pre = tuple(value_prefixes)
+    roots = frozenset(input_roots) if lr_input is not None else frozenset()
+    inp: list[torch.nn.Parameter] = []
     trunk: list[torch.nn.Parameter] = []
     value: list[torch.nn.Parameter] = []
     for name, p in model.named_parameters():
-        if p.requires_grad:
-            (value if name.startswith(pre) else trunk).append(p)
+        if not p.requires_grad:
+            continue
+        if name.startswith(pre):
+            value.append(p)
+        elif name.split(".", 1)[0] in roots:
+            inp.append(p)
+        else:
+            trunk.append(p)
     if not value:
         raise ValueError(f"no parameter name starts with {pre}")
     if not trunk:
         raise ValueError("every parameter is in the value module")
-    return [
+    out = [
         {"params": trunk, "lr": lr_trunk, "base_lr": lr_trunk, "name": "trunk"},
         {"params": value, "lr": lr_value, "base_lr": lr_value, "name": "value"},
     ]
+    if lr_input is None:
+        return out
+    if not inp:
+        raise ValueError(f"lr_input is set but no parameter is under the input roots {roots}")
+    return [{"params": inp, "lr": lr_input, "base_lr": lr_input, "name": "input"}, *out]
 
 
 def make_optimizer(
@@ -1246,12 +1384,81 @@ def make_optimizer(
     value_prefixes: Sequence[str] = ("value.",),
     *,
     cfg: ScheduleCfg = DEFAULT,
+    input_roots: Sequence[str] = (),
     weight_decay: float = 1e-4,
     **adamw: Any,
 ) -> torch.optim.AdamW:
-    """One AdamW (weight decay 1e-4) over `param_groups`, at the cfg's base lrs."""
-    groups = param_groups(model, value_prefixes, lr_trunk=cfg.lr_trunk, lr_value=cfg.lr_value)
+    """One AdamW (weight decay 1e-4) over `param_groups`, at the cfg's base lrs.
+
+    A group at lr 0 does not move: AdamW scales both its step and its decoupled
+    weight decay by the lr (`ScheduleCfg.lr_input`'s adapt phase freezes the trunk so).
+    """
+    groups = param_groups(
+        model,
+        value_prefixes,
+        lr_trunk=cfg.lr_trunk,
+        lr_value=cfg.lr_value,
+        lr_input=cfg.lr_input,
+        input_roots=input_roots,
+    )
     return torch.optim.AdamW(groups, lr=cfg.lr_trunk, weight_decay=weight_decay, **adamw)
+
+
+def load_opt_state(
+    opt: torch.optim.Optimizer,
+    saved: Mapping[str, Any],
+    model: torch.nn.Module,
+    value_prefixes: Sequence[str] = ("value.",),
+    *,
+    input_roots: Sequence[str] = (),
+) -> None:
+    """`opt.load_state_dict(saved)`, also across a change of `param_groups`' layout.
+
+    Optimizer state is keyed by position in the flat, group-ordered parameter list,
+    so a state saved with 2 groups ("trunk", "value") cannot load into 3 ("input",
+    "trunk", "value") or back. Then every saved position is mapped to its parameter
+    (the saved layout rebuilt from ``model`` and ``input_roots``) and the state moves
+    to that parameter's position in ``opt``; the groups keep ``opt``'s settings.
+    """
+    have = [g.get("name") for g in opt.param_groups]
+    was = [g.get("name") for g in saved["param_groups"]]
+    if was == have:
+        opt.load_state_dict(saved)  # type: ignore[arg-type]
+        return
+    layouts = {
+        False: param_groups(model, value_prefixes, input_roots=input_roots),
+        True: param_groups(model, value_prefixes, lr_input=0.0, input_roots=input_roots),
+    }
+    old = {g["name"]: g["params"] for g in layouts["input" in was]}
+    if set(was) != set(old):
+        raise ValueError(f"saved optimizer groups {was} are not a param_groups layout")
+    old_flat: list[torch.nn.Parameter] = []
+    for g in saved["param_groups"]:
+        ps = old[g["name"]]
+        if len(ps) != len(g["params"]):
+            raise ValueError(
+                f"saved group {g['name']!r} has {len(g['params'])} parameters, the model {len(ps)}"
+            )
+        old_flat.extend(ps)
+    saved_idx = [i for g in saved["param_groups"] for i in g["params"]]
+    by_param = {id(p): saved_idx[k] for k, p in enumerate(old_flat)}
+    state: dict[int, Any] = {}
+    groups: list[dict[str, Any]] = []
+    i = 0
+    for g in opt.param_groups:
+        idx = []
+        for p in g["params"]:
+            j = by_param[id(p)]
+            if j in saved["state"]:
+                st = saved["state"][j]
+                ea = st.get("exp_avg")
+                if ea is not None and tuple(ea.shape) != tuple(p.shape):
+                    raise ValueError(f"saved moments {tuple(ea.shape)} != {tuple(p.shape)}")
+                state[i] = st
+            idx.append(i)
+            i += 1
+        groups.append({k: v for k, v in g.items() if k != "params"} | {"params": idx})
+    opt.load_state_dict({"state": state, "param_groups": groups})
 
 
 def set_lr(opt: torch.optim.Optimizer, frac: float) -> dict[str, float]:
@@ -1338,6 +1545,9 @@ class AlgoState:
         self.hold = HoldBack(hold_iters)
         self.sched: IterSchedule | None = None
         self._normalized = False
+        # The advantage filter's running max |advantage| (`adv_filter_keep`); None
+        # until a filtered update has run, and then saved under "adv_max".
+        self.adv_max: float | None = None
 
     # The iteration protocol (see the module docstring).
 
@@ -1372,6 +1582,14 @@ class AlgoState:
             ret.adv, _col(table, "dtype", np.int64), ret.pi, _col(table, "is_combat", bool)
         )
 
+    def filter_rows(self, ret: Returns, frac: float) -> tuple[np.ndarray, float]:
+        """The trained rows the advantage filter keeps and its threshold (`adv_filter_keep`);
+        advances the running maximum. Call it once per iteration, after `normalize`."""
+        keep, a_max, eta = adv_filter_keep(ret.adv, ret.trained, self.adv_max, frac=frac)
+        if math.isfinite(a_max):
+            self.adv_max = a_max
+        return keep, eta
+
     def end(
         self,
         table: Mapping[str, Any],
@@ -1397,7 +1615,7 @@ class AlgoState:
     def to_dict(self) -> dict[str, Any]:
         if self.sched is not None:
             raise RuntimeError("save between iterations (after end())")
-        return {
+        d = {
             "version": self.VERSION,
             "cfg": self.cfg.to_dict(),
             "n_types": self.n_types,
@@ -1410,6 +1628,10 @@ class AlgoState:
             "adv": self.adv.to_dict(),
             "hold": self.hold.to_dict(),
         }
+        # Optional, so a state no filtered update touched equals an older one's.
+        if self.adv_max is not None:
+            d["adv_max"] = float(self.adv_max)
+        return d
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any], cfg: ScheduleCfg | None = None) -> AlgoState:
@@ -1428,4 +1650,6 @@ class AlgoState:
         s.collapse = EntropyCollapse.from_dict(d["collapse"])
         s.adv = AdvNorm.from_dict(d["adv"])
         s.hold = HoldBack.from_dict(d["hold"])
+        if d.get("adv_max") is not None:
+            s.adv_max = float(d["adv_max"])
         return s

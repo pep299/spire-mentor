@@ -44,12 +44,15 @@ through `ppo.e2e.ckpt` (`save`). `Rank` also runs in-process (`world == 1`).
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import queue
 import signal
+import threading
 import time
 import traceback
+from collections.abc import Callable, Iterable, Iterator
 from multiprocessing import shared_memory
 from types import SimpleNamespace
 from typing import Any
@@ -58,16 +61,21 @@ import numpy as np
 import torch
 
 from . import algo as A
-from . import ckpt
+from . import ckpt, rowstore
+from . import contracts as C
 from . import schedules as S
 from .net import (
+    INPUT_ROOTS,
     E2ENet,
     NetConfig,
     check_prior,
+    file_sha256,
+    load_checkpoint,
     net_from_state,
     net_state,
     save_checkpoint,
     to_batch,
+    to_packed,
 )
 from .rowstore import Chunk, axis_rows, batch_from_shm, take, take_to_shm
 
@@ -81,6 +89,49 @@ NO_BUCKETS = {
     "ppool_buckets": None,
 }
 LEARNER_FORMATS = ("ppo.e2e.learner/3",)
+
+
+def ahead(make: Callable[[Any], Any], items: Iterable[Any], depth: int = 2) -> Iterator[Any]:
+    """`make(item)` for each of `items`, in order, built by one thread up to `depth`
+    results ahead of the consumer (#1550): the update's steps wait on the device,
+    and the host builds the next micro-batches meanwhile instead of in between.
+    An error in `make` is raised where its result would have come. Closing the
+    iterator (or dropping it) ends the thread."""
+    out: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=max(1, depth))
+    stop = threading.Event()
+    done = object()
+
+    def put(x: tuple[bool, Any]) -> bool:
+        while not stop.is_set():
+            try:
+                out.put(x, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def run() -> None:
+        try:
+            for it in items:
+                if not put((True, make(it))):
+                    return
+            put((True, done))
+        except BaseException as e:  # handed to the consumer
+            put((False, e))
+
+    t = threading.Thread(target=run, name="e2e-batch-ahead", daemon=True)
+    t.start()
+    try:
+        while True:
+            ok, x = out.get()
+            if not ok:
+                raise x
+            if x is done:
+                return
+            yield x
+    finally:
+        stop.set()
+        t.join()
 
 
 def upload(x: np.ndarray, dev: torch.device) -> torch.Tensor:
@@ -112,8 +163,15 @@ STAT_SCALARS = (
     "ks_kl",
     "ks_ce",
     "ks_loss",
+    "n_fl",
+    "fl_loss",
+    "fl_below",
 )
-STAT_VECTORS = ("n_pi_t", "ent_t", "kl_t")
+STAT_VECTORS = ("n_pi_t", "ent_t", "kl_t", "n_v_t", "vloss_t", "n_ks_t", "ks_kl_t")
+#: The update bins its per-type statistics by (character, type), `char * n_types +
+#: type` with the character from each row's X_CHAR (`rowstore.row_chars`), and folds
+#: the bins back to per-type sums: pooled per type, and split by character (GH #1197).
+N_CHARS = len(C.CHARACTERS)
 #: The value module's parameter-name prefix (`E2ENet.value`): the 3e-4 AdamW group.
 VALUE_PREFIXES = ("value.",)
 
@@ -124,7 +182,178 @@ def loss_cfg(cfg: Any) -> A.LossCfg:
         is_clamp=float(cfg.is_cap),
         dual_clip=float(cfg.dual_clip),
         vf_coef=float(cfg.vf_coef),
+        vf_coef_run=None if float(cfg.vf_coef_run) < 0 else float(cfg.vf_coef_run),
     )
+
+
+def fold_chars(v: Any, n_types: int) -> np.ndarray:
+    """(character, type) bins summed over the characters: the per-type sums."""
+    return np.asarray(v, np.float64).reshape(-1, n_types).sum(0)
+
+
+def char_type_means(
+    s: Any, n: Any, dtypes: tuple[str, ...], n_types: int | None = None
+) -> dict[str, dict[str, float]]:
+    """{character: {type: s / n}} of (character, type) bin sums `s` over counts `n`
+    (`n_types` types per character, default `len(dtypes)`), for the bins with rows;
+    characters without any are left out."""
+    nt = int(n_types or len(dtypes))
+    s2 = np.asarray(s, np.float64).reshape(-1, nt)
+    n2 = np.asarray(n, np.float64).reshape(-1, nt)
+    out = {}
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for c in range(len(s2)):
+            d = type_dict(np.where(n2[c] > 0, s2[c] / n2[c], np.nan), dtypes)
+            if d:
+                out[C.CHARACTERS[c]] = d
+    return out
+
+
+def distill_char_ids(names: Any) -> np.ndarray:
+    """`ScheduleCfg.distill_chars` as indices into `contracts.CHARACTERS` (what
+    `rowstore.row_chars` returns); ValueError on a name that is not a character."""
+    bad = [c for c in names if c not in C.CHARACTERS]
+    if bad or not len(names):
+        raise ValueError(f"distill_chars {list(names)!r}: each must be one of {C.CHARACTERS}")
+    return np.array([C.CHARACTERS.index(c) for c in names], np.int64)
+
+
+def checkpoint_filled(path: str) -> tuple[str, ...]:
+    """The fill events a checkpoint's net was trained on (its `stamps["filled"]`)."""
+    ck = torch.load(str(path), map_location="cpu", weights_only=True)
+    return tuple(sorted((ck.get("cfg") or {}).get("stamps", {}).get("filled") or ()))
+
+
+def check_distill_teacher_inputs(
+    teacher_filled: Any, lane_filled: Any, source: str, where: str = "distill_ckpt"
+) -> None:
+    """Refuse a teacher fed inputs it was not trained on (GH #1197, the 791 -> 728 case).
+
+    The "chars" fill event does not only add inputs: on an Ironclad row it rewrites
+    existing ones (live damage previews, tactical columns), so a teacher trained without
+    it must never read a "chars" lane's rows. `source` "update" feeds it the lane's own
+    rows, so its "chars" must match the lane's; "acting" feeds it the workers' chars-off
+    shadow rows, so it must be a teacher without "chars"."""
+    t_chars = C.FILL_CHARS in set(teacher_filled or ())
+    l_chars = C.FILL_CHARS in set(lane_filled or ())
+    if source == "acting":
+        if t_chars:
+            raise ValueError(
+                f'{where}: it was trained with "{C.FILL_CHARS}"; distill_source "acting" '
+                'scores chars-off shadow rows: use distill_source "update"'
+            )
+        return
+    if t_chars != l_chars:
+        if l_chars:
+            raise ValueError(
+                f'{where}: it was trained without "{C.FILL_CHARS}" (filled '
+                f"{sorted(teacher_filled or ())}) but this lane's rows carry it: use "
+                'distill_source "acting" (it scores chars-off shadow rows)'
+            )
+        raise ValueError(
+            f'{where}: it reads "{C.FILL_CHARS}", which this lane\'s rows do not carry'
+        )
+
+
+def check_distill_cfg(cfg: S.ScheduleCfg, lane_filled: Any = None) -> None:
+    """Fail fast on a bad distillation config (the learner calls it before any worker
+    starts): the characters exist, the checkpoint's file sha256 is the declared one and,
+    with `lane_filled` (the lane's `--filled`), its inputs fit the distill source
+    (`check_distill_teacher_inputs`)."""
+    if cfg.distill_ckpt is None:
+        return
+    distill_char_ids(cfg.distill_chars)
+    got = file_sha256(cfg.distill_ckpt)
+    if got != cfg.distill_sha256:
+        raise ValueError(
+            f"distill_ckpt {cfg.distill_ckpt}: sha256 {got} != distill_sha256 {cfg.distill_sha256}"
+        )
+    if lane_filled is not None:
+        check_distill_teacher_inputs(
+            checkpoint_filled(cfg.distill_ckpt),
+            lane_filled,
+            cfg.distill_source,
+            f"distill_ckpt {cfg.distill_ckpt}",
+        )
+
+
+def load_distill_rare(cfg: S.ScheduleCfg) -> Any:
+    """The RareMap JSON the shadow applies (`ScheduleCfg.distill_rare`: a #1081 combat
+    checkpoint's `ck["rare"]`), None without one. Refuses a map whose
+    `teachers.rare_sha256` is not `distill_rare_sha256`."""
+    if cfg.distill_rare is None:
+        return None
+    from .teachers import rare_sha256
+
+    ck = torch.load(str(cfg.distill_rare), map_location="cpu", weights_only=True)
+    if not isinstance(ck, dict) or "rare" not in ck:
+        raise ValueError(f"distill_rare {cfg.distill_rare}: no RareMap (ck['rare'])")
+    got = rare_sha256(ck["rare"])
+    if got != cfg.distill_rare_sha256:
+        raise ValueError(
+            f"distill_rare {cfg.distill_rare}: rare_sha256 {got} != distill_rare_sha256"
+            f" {cfg.distill_rare_sha256}"
+        )
+    return ck["rare"]
+
+
+def load_distill_teacher(
+    cfg: S.ScheduleCfg,
+    device: torch.device | str,
+    *,
+    schema_sha256: str,
+    vocab_sha256: str,
+    student: E2ENet | None = None,
+    lane_filled: Any = None,
+) -> E2ENet:
+    """The frozen distillation teacher of `cfg` (`ScheduleCfg.distill_ckpt`) on `device`,
+    in eval mode with no parameter requiring a gradient. Refuses a file whose sha256 is
+    not `distill_sha256`, a different schema or vocab, (with `student`) a different
+    `NetConfig` or content prior, and (with `lane_filled`) inputs that do not fit the
+    distill source (`check_distill_teacher_inputs`)."""
+    check_distill_cfg(cfg, lane_filled)
+    net, _ = load_checkpoint(
+        str(cfg.distill_ckpt), schema_sha256=schema_sha256, vocab_sha256=vocab_sha256
+    )
+    if student is not None:
+        if net.cfg.to_dict() != student.cfg.to_dict():
+            raise ValueError(
+                f"distill_ckpt {cfg.distill_ckpt}: net {net.cfg.to_dict()} != the student's "
+                f"{student.cfg.to_dict()}"
+            )
+        if net.prior_sha256 != student.prior_sha256:
+            raise ValueError(
+                f"distill_ckpt {cfg.distill_ckpt}: content prior {net.prior_sha256} != the "
+                f"student's {student.prior_sha256}"
+            )
+    net = net.to(device)
+    net.eval()
+    net.requires_grad_(False)
+    return net
+
+
+def distill_teacher_probs(
+    t_logits: torch.Tensor, n_classes: torch.Tensor, sel: torch.Tensor, width: int
+) -> torch.Tensor:
+    """[B, width] fp32 teacher probabilities for `ppo_losses`' teacher term: row
+    `sel[j]` gets the softmax of `t_logits[j]` (the teacher's logits of the selected
+    rows, in order) over its `n_classes` merged classes, masked exactly like the
+    student's log-softmax (`algo.class_mask`, `algo.NEG`); every other row is NaN
+    (no teacher). `n_classes` is that of all B rows; `t_logits` may be narrower or
+    wider than `width` (it pads its own sub-batch), as long as it covers the classes."""
+    b = int(sel.shape[0])
+    out = torch.full((b, width), math.nan, dtype=torch.float32, device=t_logits.device)
+    if not int(t_logits.shape[0]):
+        return out
+    nc = n_classes[sel].long()
+    lg = torch.full(
+        (int(t_logits.shape[0]), width), A.NEG, dtype=torch.float32, device=t_logits.device
+    )
+    w = min(width, int(t_logits.shape[1]))
+    lg[:, :w] = t_logits[:, :w].float()
+    cm = A.class_mask(nc, width)
+    out[sel] = torch.softmax(lg.masked_fill(~cm, A.NEG), dim=-1)
+    return out
 
 
 def type_dict(v: np.ndarray, dtypes: tuple[str, ...]) -> dict[str, float]:
@@ -133,6 +362,68 @@ def type_dict(v: np.ndarray, dtypes: tuple[str, ...]) -> dict[str, float]:
     for i, x in enumerate(np.asarray(v, np.float64)):
         if math.isfinite(x):
             out[dtypes[i] if i < len(dtypes) else str(i)] = float(x)
+    return out
+
+
+#: `_adv_diag`'s candidate filter thresholds, as fractions of the iteration's max |advantage|.
+ADV_DIAG_FRACS = (0.001, 0.003, 0.01, 0.03, 0.1)
+
+
+def _adv_diag(
+    a: A.AlgoState,
+    table: dict[str, np.ndarray],
+    ret: A.Returns,
+    values: np.ndarray,
+    v_behav: np.ndarray,
+    it: int,
+    dtype: np.ndarray,
+    dtypes: tuple[str, ...],
+) -> dict[str, Any]:
+    """`Cfg.adv_diag` (stats only, GH #1538 / #1550): what the advantage filter and the
+    reused pre-pass would do to this iteration, without doing it.
+
+    - ``below``: per candidate fraction of the max |advantage|, the share of trained
+      rows under it, overall and per decision type; ``q``: quantiles of |advantage|.
+    - ``reuse``: this iteration's rows take ``v_behav`` for their value, the returns
+      are computed again, and the two sets of advantages are compared on the
+      student rows (correlation, sign agreement, mean absolute difference), next
+      to the value gap itself.
+    """
+    tr = ret.trained
+    out: dict[str, Any] = {}
+    if not tr.any():
+        return out
+    aa = np.abs(ret.adv[tr])
+    top = float(aa.max())
+    dt = dtype[tr]
+    n_t = len(dtypes)
+    cnt = np.maximum(np.bincount(dt, minlength=n_t), 1)
+    out["a_max"] = top
+    out["q"] = {f"p{q}": float(np.quantile(aa, q / 100)) for q in (10, 25, 50, 75, 90, 99)}
+    out["below"] = {
+        str(f): {
+            "all": float((aa < f * top).mean()),
+            "t": type_dict(np.bincount(dt[aa < f * top], minlength=n_t) / cnt, dtypes),
+        }
+        for f in ADV_DIAG_FRACS
+    }
+    fresh = np.asarray(table["iter"], np.int64) == it
+    v_mix = np.where(fresh, v_behav.astype(np.float64), values)
+    ret_b = a.returns(table, v_mix)
+    m = ret.pi & fresh
+    if int(m.sum()) > 2:
+        x, y = ret.adv[m], ret_b.adv[m]
+        dv = v_behav[m].astype(np.float64) - values[m]
+        out["reuse"] = {
+            "rows": int(m.sum()),
+            "v_gap_mean": float(dv.mean()),
+            "v_gap_abs": float(np.abs(dv).mean()),
+            "v_gap_p99": float(np.quantile(np.abs(dv), 0.99)),
+            "adv_corr": float(np.corrcoef(x, y)[0, 1]),
+            "adv_sign": float((np.sign(x) == np.sign(y)).mean()),
+            "adv_gap_abs": float(np.abs(x - y).mean()),
+            "adv_abs": float(np.abs(x).mean()),
+        }
     return out
 
 
@@ -155,13 +446,20 @@ class Rank:
         self.net.train()
         self.algo = A.AlgoState.from_dict(init["algo"])
         self.opt = A.make_optimizer(
-            self.net, VALUE_PREFIXES, cfg=self.algo.cfg, weight_decay=float(cfg.weight_decay)
+            self.net,
+            VALUE_PREFIXES,
+            cfg=self.algo.cfg,
+            input_roots=INPUT_ROOTS,
+            weight_decay=float(cfg.weight_decay),
         )
         if init.get("opt") is not None:
-            self.opt.load_state_dict(init["opt"])
+            # A state saved with or without the "input" group (lr_input) loads either way.
+            A.load_opt_state(
+                self.opt, init["opt"], self.net, VALUE_PREFIXES, input_roots=INPUT_ROOTS
+            )
             # A resume restores the moments, not the saved hyperparameters: the cfg's
             # base lrs (what LrWatch checks) and weight decay hold (review finding LRN-4).
-            base = {"trunk": self.algo.cfg.lr_trunk, "value": self.algo.cfg.lr_value}
+            base = self.algo.cfg.base_lrs()
             for g in self.opt.param_groups:
                 g["base_lr"] = float(base[g["name"]])
                 g["weight_decay"] = float(cfg.weight_decay)
@@ -175,7 +473,29 @@ class Rank:
                 self.ema.load_state_dict(init["ema"])
                 self.ema.copy_from(state)
         self.loss_cfg = loss_cfg(cfg)
+        self._packed: Any = None  # `_fwd_packed`'s forward
         self.params = [p for p in self.net.parameters() if p.requires_grad]
+        # The distillation teacher (`ScheduleCfg.distill_ckpt`): a plain attribute, never
+        # a submodule of `net`, so the optimizer, the EMA, the sync check and every save
+        # leave it out. Loaded whenever a checkpoint is named with distill_source
+        # "update" (its sha is checked even at lambda 0); it only runs at lambda > 0.
+        # With "acting" the learner scored the rows when it served them (`tprob`): the
+        # rank loads no teacher.
+        self.distill: E2ENet | None = None
+        self.distill_ids = np.zeros(0, np.int64)
+        dc = self.algo.cfg
+        if dc.distill_ckpt is not None:
+            self.distill_ids = distill_char_ids(dc.distill_chars)
+            if dc.distill_source == "update":
+                self.distill = load_distill_teacher(
+                    dc,
+                    self.dev,
+                    schema_sha256=self.schema_sha256,
+                    vocab_sha256=self.vocab_sha256,
+                    student=self.net,
+                    lane_filled=getattr(cfg, "filled", None),
+                )
+                self.distill.bf16 = self.net.bf16
 
     # ── collectives ─────────────────────────────────────────────────────
 
@@ -217,8 +537,31 @@ class Rank:
 
     # ── one update ──────────────────────────────────────────────────────
 
+    def _batch(self, rows: Chunk, idx: np.ndarray) -> Any:
+        return to_batch(take(rows, idx), self.dev, pin=True, **NO_BUCKETS)
+
     def _fwd(self, rows: Chunk, idx: np.ndarray) -> Any:
-        return self.net(to_batch(take(rows, idx), self.dev, pin=True, **NO_BUCKETS))
+        return self.net(self._batch(rows, idx))
+
+    def _distill_logits(self, rows: Chunk, idx: np.ndarray) -> torch.Tensor:
+        """The distillation teacher's policy logits of rows `idx` (no gradient, the
+        student's autocast). The serving path: the teacher's value module never runs."""
+        assert self.distill is not None
+        with torch.no_grad():
+            b = to_batch(take(rows, idx), self.dev, pin=True, **NO_BUCKETS)
+            return self.distill.policy(b)
+
+    def _fwd_packed(self, rows: Chunk, idx: np.ndarray) -> Any:
+        """The pre-pass's forward of `idx` on the packed (pad-free) path, compiled
+        once per rank on CUDA as the learner's serving is (`Cfg.compile_serve`)."""
+        if self._packed is None:
+            self._packed = self.net.forward_packed
+            if self.dev.type == "cuda":
+                self._packed = torch.compile(self.net.forward_packed, dynamic=True)
+        return self._packed(self._packed_batch(rows, idx))
+
+    def _packed_batch(self, rows: Chunk, idx: np.ndarray) -> Any:
+        return to_packed(take(rows, idx), self.dev, pin=True)
 
     def update(self, job: dict[str, Any]) -> dict[str, Any]:
         a = self.algo
@@ -294,6 +637,9 @@ class Rank:
         dt_all = np.asarray(table["dtype"], np.int64)
         comb_all = np.asarray(table["is_combat"], bool)
         n_types = a.n_types
+        # GH #1197: the statistics' (character, type) bins (see N_CHARS).
+        n_ct = N_CHARS * n_types
+        ct_all = rowstore.row_chars(rows.rb) * n_types + dt_all
 
         # ── pre-pass ──
         tp = time.time()
@@ -302,46 +648,103 @@ class Rank:
         ent_s = torch.zeros(n_types, device=dev)
         ent_c = torch.zeros(n_types, device=dev)
         ent_n = torch.zeros(n_types, device=dev)  # normalised entropy (stats only)
+        ent_n_ct = torch.zeros(n_ct, device=dev)  # the same by (character, type)
         probe_prox: dict[int, tuple[np.ndarray, torch.Tensor]] = {}
         other = np.flatnonzero(~masks.trained & ~masks.dormant)
         other = other[np.argsort(n_tok[other], kind="stable")]
         step = max(1, int(cfg.fwd_chunk))
         chunks = [other[i : i + step] for i in range(0, len(other), step)]
-        self.net.eval()
-        with torch.no_grad():
-            for j, idx in enumerate(strata):
-                if j % world != rank or not len(idx):
-                    continue
-                out = self._fwd(rows, idx)
-                ti = upload(idx, dev)
-                nc = upload(nc_all[idx], dev)
+        # `packed_prepass` (#1550): the trained rows go through the packed forward in
+        # length-sorted chunks of `fwd_chunk` rows, instead of one padded forward per
+        # stratum (~340 rows): 20 s -> 11 s of the lane's update. Only the probe
+        # strata keep their padded forward, whose logits `_probe_kl` compares with
+        # the same forward after the epoch.
+        packed = bool(getattr(cfg, "packed_prepass", False))
+        fwd = self._fwd_packed if packed else self._fwd
+        # `prepass_reuse` (GH #1550): this iteration's rows keep what the serving net
+        # wrote, so only the carried rows and the teacher-acted ones get a forward.
+        # The probe strata then get their own forward (as with `packed_prepass`),
+        # which is also the entropy sample: a random 24 strata of the trained rows.
+        reuse = bool(getattr(cfg, "prepass_reuse", False))
+        v_behav = np.asarray(table["v_behav"], np.float32)
+        lp_behav = np.asarray(table["logp_behav"], np.float32)
+        served = np.zeros(n, bool)  # rows that take the serving net's value and log-prob
+        if reuse:
+            fresh_rows = np.asarray(table["iter"], np.int64) == it
+            student = np.asarray(table["actor"], np.int64) == A.ACTOR_STUDENT
+            served = fresh_rows & (student | ~masks.trained)
+            other = other[~served[other]]
+            chunks = [other[i : i + step] for i in range(0, len(other), step)]
+        own_probe = packed or reuse  # the probe strata get a forward of their own
+        if own_probe:
+            tr = trained_idx[~served[trained_idx]]
+            tr = tr[np.argsort(n_tok[tr], kind="stable")]
+            pre = [tr[i : i + step] for i in range(0, len(tr), step)]
+        else:
+            pre = strata
+        n_fwd = int(sum(len(x) for x in pre) + sum(len(x) for x in chunks))
+
+        def absorb(idx: np.ndarray, out: Any, *, store: bool = True, ent: bool = True) -> None:
+            nonlocal ent_s, ent_c, ent_n, ent_n_ct
+            ti = upload(idx, dev)
+            nc = upload(nc_all[idx], dev)
+            if store:
                 values[ti] = out.value.float()
                 lp_prox[ti] = A.logp_of(out.logits, nc, upload(act_all[idx], dev))
-                es, ec = A.entropy_by_type(
-                    out.logits,
-                    nc,
-                    upload(dt_all[idx], dev),
-                    upload(masks.pi[idx], dev),
-                    n_types,
-                )
-                ent_s += es
-                ent_c += ec
-                ent_n += normalized_entropy_by_type(
-                    out.logits, nc, dt_all[idx], masks.pi[idx], n_types
-                )
-                if j in probe:
+            if not ent:
+                return
+            es, ec = A.entropy_by_type(
+                out.logits,
+                nc,
+                upload(dt_all[idx], dev),
+                upload(masks.pi[idx], dev),
+                n_types,
+            )
+            ent_s += es
+            ent_c += ec
+            ent_n += normalized_entropy_by_type(out.logits, nc, dt_all[idx], masks.pi[idx], n_types)
+            ent_n_ct += normalized_entropy_by_type(out.logits, nc, ct_all[idx], masks.pi[idx], n_ct)
+
+        self.net.eval()
+        with torch.no_grad():
+            for j, idx in enumerate(pre):
+                if j % world != rank or not len(idx):
+                    continue
+                out = fwd(rows, idx)
+                absorb(idx, out, ent=not reuse)
+                if not own_probe and j in probe:
                     probe_prox[j] = (idx, out.logits.float())
+            if own_probe:
+                for j in sorted(probe):
+                    if j % world == rank and len(strata[j]):
+                        out = self._fwd(rows, strata[j])
+                        probe_prox[j] = (strata[j], out.logits.float())
+                        if reuse:
+                            absorb(strata[j], out, store=False)
             for c, idx in enumerate(chunks):
                 if c % world == rank:
-                    values[upload(idx, dev)] = self._fwd(rows, idx).value.float()
+                    values[upload(idx, dev)] = fwd(rows, idx).value.float()
         self.net.train()
-        flat = self._sum(torch.cat([values, lp_prox, ent_s, ent_c, ent_n]))
+        flat = self._sum(torch.cat([values, lp_prox, ent_s, ent_c, ent_n, ent_n_ct]))
         values_np = flat[:n].double().cpu().numpy()
         lp_prox_np = flat[n : 2 * n].cpu().numpy()
         o = 2 * n
         ent_s_np = flat[o : o + n_types].double().cpu().numpy()
         ent_c_np = flat[o + n_types : o + 2 * n_types].double().cpu().numpy()
-        ent_n_np = flat[o + 2 * n_types :].double().cpu().numpy()
+        ent_n_np = flat[o + 2 * n_types : o + 3 * n_types].double().cpu().numpy()
+        ent_n_ct_np = flat[o + 3 * n_types :].double().cpu().numpy()
+        if reuse:
+            values_np[served] = v_behav[served]
+            lp_prox_np[served] = lp_behav[served]
+        # The pre-pass covers the strata, i.e. the trained rows: their counts per bin.
+        # (With `prepass_reuse` the entropy sample is the probe strata's rows.)
+        ent_rows = (
+            np.concatenate([strata[j] for j in sorted(probe)] or [trained_idx[:0]])
+            if reuse
+            else trained_idx
+        )
+        pi_tr = ent_rows[masks.pi[ent_rows]]
+        ent_c_ct_np = np.bincount(ct_all[pi_tr], minlength=n_ct).astype(np.float64)
         prepass_s = time.time() - tp
         nonfinite: list[str] = []
         live = ~masks.dormant
@@ -355,20 +758,120 @@ class Rank:
         if not (np.array_equal(ret.trained, masks.trained) and np.array_equal(ret.pi, masks.pi)):
             raise RuntimeError("the loss masks moved with the values")
         adv = a.normalize(table, ret)
+        # `adv_filter` (GH #1538), after the moments: the rows under the threshold lose
+        # their policy terms ("pi") or leave the minibatches ("pi+v"). `ret` itself
+        # stays whole for the hold-back, the probe and the statistics.
+        flt = str(getattr(cfg, "adv_filter", "off"))
+        if flt not in A.ADV_FILTER_MODES:
+            raise ValueError(f"adv_filter {flt!r}: one of {A.ADV_FILTER_MODES}")
+        pi_rows, train_strata = ret.pi, strata
+        flt_stats: dict[str, Any] | None = None
+        if flt != "off":
+            keep, eta = a.filter_rows(ret, float(cfg.adv_filter_frac))
+            n_tr = max(1, len(trained_idx))
+            flt_stats = {
+                "mode": flt,
+                "eta": eta,
+                "a_max": a.adv_max,
+                "keep": float(keep.sum()) / n_tr,
+                "rows_kept": int(keep.sum()),
+                "keep_t": type_dict(
+                    np.bincount(dt_all[keep], minlength=n_types)
+                    / np.maximum(np.bincount(dt_all[ret.trained], minlength=n_types), 1),
+                    self.dtypes,
+                ),
+            }
+            if flt == "pi":
+                pi_rows = ret.pi & keep
+            else:
+                kept = trained_idx[keep[trained_idx]]
+                n_mb_k = max(1, round(len(kept) / max(1, int(cfg.minibatch))))
+                train_strata = [kept[s] for s in A.length_strata(n_tok[kept], per_mb * n_mb_k)]
+        diag = (
+            _adv_diag(a, table, ret, values_np, v_behav, it, dt_all, self.dtypes)
+            if (rank == 0 and bool(getattr(cfg, "adv_diag", False)))
+            else None
+        )
         applied = A.set_lr(self.opt, sched.lr_frac)
         has_t = np.asarray(table["has_t"], bool)
         beta = sched.beta_rows(dt_all, comb_all)
+        # `adv_filter_beta_rescale`: the filter takes the entropy bonus away with the
+        # rows it drops (the screen's arm C lost a quarter of its combat entropy). Scale
+        # the kept rows' coefficient per decision type by policy rows / kept policy rows,
+        # so each type's summed coefficient is what it is without the filter.
+        if flt_stats is not None and bool(getattr(cfg, "adv_filter_beta_rescale", False)):
+            n_pi_t = np.bincount(dt_all[ret.pi], minlength=n_types).astype(np.float64)
+            n_kept_t = np.bincount(dt_all[ret.pi & keep], minlength=n_types).astype(np.float64)
+            cap = max(1.0, float(getattr(cfg, "adv_filter_beta_cap", A.ADV_FILTER_BETA_CAP)))
+            scale_t = np.minimum(n_pi_t / np.maximum(n_kept_t, 1.0), cap)
+            scale_t[n_pi_t == 0] = 1.0
+            beta = (beta * scale_t[dt_all]).astype(beta.dtype)
+            flt_stats["beta_scale_t"] = type_dict(
+                np.where(n_pi_t > 0, scale_t, np.nan), self.dtypes
+            )
         ks = sched.ks_rows(dt_all, has_t)
-        lp_behav = np.asarray(table["logp_behav"], np.float32)
+        floor_p = sched.floor_rows(dt_all, nc_all)
+        floor_w = None
+        if floor_p.any():
+            floor_w = np.full(n, sched.floor_coef, np.float32)
+        else:
+            floor_p = None
         target = ret.target
         use_teacher = bool(np.any(sched.ks_types > 0))
+        # Learner-side distillation (ScheduleCfg.distill_*): the frozen teacher's probs
+        # on the trained rows of the distill characters, through the same teacher term.
+        dcfg = a.cfg
+        # "acting": the probs are the rows' own `tprob` (scored at serving time on the
+        # chars-off shadow rows); a distill row without them (its shadow was lost) gets
+        # no term and is counted.
+        acting = bool(dcfg.distill_acting)
+        distill_live = bool(
+            dcfg.distill_on and sched.policy_on and (acting or self.distill is not None)
+        )
+        if dcfg.distill_on and use_teacher:
+            raise RuntimeError(
+                "distillation (distill_lambda > 0) and the stored-row KS teacher (lambda_KS > 0)"
+                " are both on: they share the teacher term; turn one off"
+            )
+        d_sel_all = np.zeros(n, bool)
+        distill_missing = 0
+        if distill_live:
+            d_sel_all = ret.trained & np.isin(rowstore.row_chars(rows.rb), self.distill_ids)
+            if acting:
+                distill_missing = int((d_sel_all & ~has_t).sum())
+                d_sel_all &= has_t
+        d_lam = float(dcfg.distill_lambda)
+        distill_s = 0.0
+        distill_rows = 0
 
         def loss_rows(idx: np.ndarray, width: int) -> A.LossRows:
+            nonlocal distill_s, distill_rows
             teacher = None
+            ks_i = ks[idx]
             if use_teacher and has_t[idx].any():
                 flat_t = axis_rows(rows, "tprob", idx)
                 teacher = A.pad_ragged(flat_t, nc_all[idx], width=width)
-            return A.LossRows.from_numpy(
+            sel = d_sel_all[idx]
+            d_teacher = None
+            if distill_live and acting and sel.any():
+                flat_t = axis_rows(rows, "tprob", idx)
+                teacher = A.pad_ragged(flat_t, nc_all[idx], width=width)
+                distill_rows += int(sel.sum())
+                ks_i = np.where(sel, d_lam, 0.0)
+            elif distill_live and sel.any():
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                t1 = time.time()
+                t_logits = self._distill_logits(rows, idx[sel])
+                d_teacher = distill_teacher_probs(
+                    t_logits, upload(nc_all[idx], dev), upload(sel, dev), width
+                )
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                distill_s += time.time() - t1
+                distill_rows += int(sel.sum())
+                ks_i = np.where(sel, d_lam, 0.0)
+            lr_ = A.LossRows.from_numpy(
                 dev,
                 n_classes=nc_all[idx],
                 action=act_all[idx],
@@ -376,35 +879,61 @@ class Rank:
                 lp_behav=lp_behav[idx],
                 adv=adv[idx],
                 target=target[idx],
-                pi=ret.pi[idx],
+                pi=pi_rows[idx],
                 v=ret.trained[idx],
                 beta=beta[idx],
-                ks=ks[idx],
-                dtype=dt_all[idx],
+                ks=ks_i,
+                dtype=ct_all[idx],  # the statistics' bins; the loss itself reads no type
                 teacher=teacher,
+                floor_p=None if floor_p is None else floor_p[idx],
+                floor_w=None if floor_w is None else floor_w[idx],
             )
+            if d_teacher is not None:  # already on the device (from_numpy copies numpy)
+                lr_ = dataclasses.replace(lr_, teacher=d_teacher)
+            return lr_
 
         acc: dict[str, torch.Tensor] = {k: torch.zeros((), device=dev) for k in STAT_SCALARS}
-        acc.update({k: torch.zeros(n_types, device=dev) for k in STAT_VECTORS})
+        acc.update({k: torch.zeros(n_ct, device=dev) for k in STAT_VECTORS})
         gnorms: list[torch.Tensor] = []
         kls: list[float] = []
         steps = epochs_run = 0
         stopped = False
         tu = time.time()
+        # This rank's forwards of the epoch, built ahead of the steps. With
+        # `packed_update` a step's strata go through ONE packed (pad-free)
+        # forward instead of one padded forward each (#1550): the lane's
+        # micro-batches (~340 rows) are small enough that launching their
+        # kernels costs more than computing them, and merged padded strata
+        # would pad every row to the longest. The loss is a sum over rows, so
+        # the step's gradient is the same up to float rounding.
+        merged = bool(getattr(cfg, "packed_update", False))
+        chunk = max(1, int(getattr(cfg, "update_chunk", 3072)))
+
+        def groups(mb: list[list[np.ndarray]]) -> list[np.ndarray]:
+            own = [idx for idx in mb[rank] if len(idx)]
+            if not (merged and own):
+                return own
+            # At most `update_chunk` rows a forward: with fewer ranks a rank gets more
+            # of the step, and one forward of it all does not fit a 24 GB device.
+            rows_ = np.concatenate(own)
+            return np.array_split(rows_, -(-len(rows_) // chunk))
+
+        build = self._packed_batch if merged else self._batch
         for epoch in range(int(cfg.epochs)):
             if not trained_idx.size or nonfinite:
                 break
             mbs = A.epoch_minibatches(
-                strata, seed=cfg.seed, it=it, epoch=epoch, per_mb=per_mb, world=world
+                train_strata, seed=cfg.seed, it=it, epoch=epoch, per_mb=per_mb, world=world
             )
+            mine = [idx for mb in mbs for idx in groups(mb)]
+            batches = ahead(lambda idx: build(rows, idx), mine)
             for mb in mbs:
                 denom = float(sum(len(s) for rr in mb for s in rr))
                 if denom == 0:
                     continue
-                for idx in mb[rank]:
-                    if not len(idx):
-                        continue
-                    out = self._fwd(rows, idx)
+                for idx in groups(mb):
+                    batch = next(batches)
+                    out = self.net.forward_packed(batch) if merged else self.net(batch)
                     lo = A.ppo_losses(
                         out.logits,
                         out.value,
@@ -412,7 +941,7 @@ class Rank:
                         policy_on=sched.policy_on,
                         denom=denom,
                         cfg=self.loss_cfg,
-                        n_types=n_types,
+                        n_types=n_ct,
                     )
                     lo.loss.backward()
                     for k, v in lo.stats.items():
@@ -426,6 +955,7 @@ class Rank:
                 gnorms.append(A.clip_and_step(self.opt, float(cfg.grad_clip)).detach())
                 self.opt.zero_grad(set_to_none=True)
                 steps += 1
+            batches.close()
             epochs_run += 1
             kl = self._probe_kl(rows, probe_prox, nc_all, masks.pi)
             kls.append(kl)
@@ -449,6 +979,9 @@ class Rank:
             m = acc[k].numel()
             sums[k] = flat_s[o : o + m].reshape(acc[k].shape).cpu()
             o += m
+        sums_ct = {k: sums[k].numpy() for k in STAT_VECTORS}
+        for k in STAT_VECTORS:
+            sums[k] = fold_chars(sums_ct[k], n_types)
         means = A.stats_means(sums)
         if rank != 0:
             return {"nonfinite": nonfinite}
@@ -471,21 +1004,62 @@ class Rank:
                 "padding": A.padding_ratio(n_tok, strata),
                 "held_dropped": dropped,
                 "prepass_s": prepass_s,
+                "prepass_rows_fwd": n_fwd,
                 "update_s": update_s,
                 "rank_s": time.time() - t0,
                 "nonfinite": nonfinite,
             }
         )
         stats.update(ret.stats(table))
+        if flt_stats is not None:
+            stats["adv_filter"] = flt_stats
+        if reuse:
+            stats["prepass_rows_served"] = int(served.sum())
+        if diag is not None:
+            stats["adv_diag"] = diag
         for k, v in means.items():
             if isinstance(v, np.ndarray):
-                if k != "n_pi_t":
+                if k not in ("n_pi_t", "n_v_t", "n_ks_t"):
                     stats[k] = type_dict(v, self.dtypes)
             else:
                 stats[k] = v
         stats["ent_prox_t"] = type_dict(ent_mean, self.dtypes)
         ent_norm = np.where(ent_c_np > 0, ent_n_np / np.maximum(ent_c_np, 1.0), np.nan)
         stats["ent_norm_t"] = type_dict(ent_norm, self.dtypes)
+        # GH #1197, by character: the same normalised entropy and k3 KL per type, and
+        # the value loss over all types (the learner's `by_char`).
+        dts = self.dtypes
+        stats["ent_norm_ct"] = char_type_means(ent_n_ct_np, ent_c_ct_np, dts, n_types)
+        stats["kl_ct"] = char_type_means(sums_ct["kl_t"], sums_ct["n_pi_t"], dts, n_types)
+        vl_c = sums_ct["vloss_t"].reshape(N_CHARS, n_types).sum(1)
+        nv_c = sums_ct["n_v_t"].reshape(N_CHARS, n_types).sum(1)
+        stats["vloss_c"] = {
+            C.CHARACTERS[c]: float(vl_c[c] / nv_c[c]) for c in range(N_CHARS) if nv_c[c] > 0
+        }
+        if dcfg.distill_on:
+            # Learner-side distillation (its loss is the teacher term: also ks_kl/ks_loss).
+            n_v_all = float(sums["n_v"])
+            stats.update(
+                {
+                    "distill_lambda": d_lam,
+                    "distill_source": dcfg.distill_source,
+                    # Teacher rows over epochs: forwards ("update"), stored probs ("acting").
+                    "distill_rows": distill_rows,
+                    # "acting": distill rows the table trained without probs (shadow lost).
+                    "distill_rows_missing": distill_missing,
+                    "distill_fwd_s": distill_s,
+                    "distill_kl": means.get("ks_kl", math.nan),
+                    "distill_loss": means.get("ks_loss", math.nan),
+                    # Its share of the minibatch-mean loss (sum over the trained rows).
+                    "distill_loss_per_row": (
+                        float(sums["ks_loss"]) / n_v_all if n_v_all > 0 else math.nan
+                    ),
+                    "distill_kl_t": type_dict(means.get("ks_kl_t", np.zeros(0)), dts),
+                    "distill_kl_ct": char_type_means(
+                        sums_ct["ks_kl_t"], sums_ct["n_ks_t"], dts, n_types
+                    ),
+                }
+            )
         stats["is_tails"] = is_tails(lp_prox_np, lp_behav, ret.pi, float(cfg.is_cap))
         stats["loss_total"] = float(
             np.nansum([stats.get(k, math.nan) for k in ("vloss", "ploss", "ks_loss")])

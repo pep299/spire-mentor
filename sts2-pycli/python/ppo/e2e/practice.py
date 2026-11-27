@@ -50,7 +50,11 @@ from typing import Any
 import numpy as np
 
 from . import contracts as C
+from . import factory
 from .env import Capture, E2EEnv, EnvConfig, Segment, new_env
+from .forced import ForcedCfg, draw_forced
+from .human import HumanCfg, draw_start
+from .mix import MixCfg, draw_character
 
 CELLS = C.CELLS  # ELITE_ACT1..3, BOSS_ACT1, BOSS_ACT2, BOSS_ACT3_DOUBLE
 DOUBLE_BOSS = "BOSS_ACT3_DOUBLE"
@@ -110,22 +114,37 @@ def boss_share(t: float) -> float:
     return _lerp(BOSS_SHARE, t)
 
 
-def cell_probs(t: float) -> dict[str, float]:
-    """P(cell) for one practice start at `t`, before fallbacks (sums to 1)."""
-    b = boss_share(t)
+def cell_probs(t: float, boss: float | None = None) -> dict[str, float]:
+    """P(cell) for one practice start at `t`, before fallbacks (sums to 1). `boss`
+    replaces the scheduled boss share (a lane's `practice_mix`)."""
+    b = boss_share(t) if boss is None else float(boss)
     out = {c: b * p for c, p in BOSS_MIX.items()}
     out.update({c: (1.0 - b) * p for c, p in ELITE_MIX.items()})
     return out
 
 
-def practice_slots(n_slots: int, t: float) -> int:
-    """How many of a worker's `n_slots` env slots run practice at `t`."""
-    return round(practice_share(t) * n_slots)
+def practice_slots(n_slots: int, t: float, share: float | None = None) -> int:
+    """How many of a worker's `n_slots` env slots run practice at `t`. `share`
+    replaces the scheduled share (a lane's `practice_mix`)."""
+    return round((practice_share(t) if share is None else float(share)) * n_slots)
 
 
-def is_practice_slot(slot: int, n_slots: int, t: float) -> bool:
+def is_practice_slot(slot: int, n_slots: int, t: float, share: float | None = None) -> bool:
     """Whether env slot `slot` (0-based) picks practice when it next starts a segment."""
-    return int(slot) < practice_slots(n_slots, t)
+    return int(slot) < practice_slots(n_slots, t, share)
+
+
+def check_practice_mix(mix: dict[str, Any]) -> dict[str, float]:
+    """A lane's `practice_mix`: optional "share" (of env slots) and "boss" (of practice
+    starts), each in [0, 1], replacing the schedule's value; {} keeps the schedule."""
+    bad = sorted(set(mix) - {"share", "boss"})
+    if bad:
+        raise ValueError(f"unknown keys {bad} (known: share, boss)")
+    out = {k: float(v) for k, v in mix.items()}
+    for k, v in out.items():
+        if not 0.0 <= v <= 1.0:
+            raise ValueError(f"{k} {v} is not in [0, 1]")
+    return out
 
 
 @dataclass
@@ -155,6 +174,7 @@ class PracticeQueues:
         worker: int,
         seed: int = 0,
         enabled: bool = True,
+        mix: dict[str, float] | None = None,
         queue_len: int = QUEUE_LEN,
         max_age: int = MAX_AGE,
         max_uses: int = MAX_USES,
@@ -164,6 +184,8 @@ class PracticeQueues:
         self.seed = int(seed)
         self.starts = 0  # practice starts so far (the uid counter)
         self.enabled = bool(enabled)
+        m = check_practice_mix(dict(mix or {}))
+        self.share, self.boss = m.get("share"), m.get("boss")  # None: the schedule
         self.queue_len = int(queue_len)
         self.max_age = int(max_age)
         self.max_uses = int(max_uses)
@@ -198,7 +220,7 @@ class PracticeQueues:
 
     def wants_practice(self, slot: int, n_slots: int, t: float) -> bool:
         """Whether env slot `slot` starts a practice segment next (False when off)."""
-        return self.enabled and is_practice_slot(slot, n_slots, t)
+        return self.enabled and is_practice_slot(slot, n_slots, t, self.share)
 
     def expire(self, now: int) -> None:
         for cell, q in self.q.items():
@@ -215,7 +237,7 @@ class PracticeQueues:
     # ── starts ──────────────────────────────────────────────────────────────
 
     def draw_cell(self, t: float) -> str:
-        probs = cell_probs(t)
+        probs = cell_probs(t, self.boss)
         cells = list(probs)
         p = np.asarray([probs[c] for c in cells], dtype=float)
         return cells[int(self.rng.choice(len(cells), p=p / p.sum()))]
@@ -286,6 +308,19 @@ class SegmentSource:
     Captures are filed at `clock()`, the actor's live decision clock, when given (review
     finding ENVR-7: a slot's own `t` is its run's start, a whole run of every slot's
     decisions stale by capture time), else at the latest `t` this source was given.
+
+    With a `mix` (`ppo.e2e.mix.MixCfg`, an all-character lane) each full run plays
+    `draw_character(seed, t, mix)`, and every env's run check (practice starts included:
+    a capture keeps its run's character) accepts the mix's characters. Without one,
+    every run is the process's character, as before.
+
+    With `forced` (`ppo.e2e.forced.ForcedCfg`, GH #1541) a full run whose seed draws a
+    card (`draw_forced`) starts with it in its deck and captures nothing: a practice
+    start replays its capture from the seed and the action log, which lack the card.
+
+    With `human` (`ppo.e2e.human.HumanCfg`) a full run whose seed draws a human start
+    (`draw_start`) plays from it instead (no forced card then) and captures nothing,
+    for the same reason.
     """
 
     def __init__(
@@ -295,11 +330,19 @@ class SegmentSource:
         n_slots: int,
         cfg: EnvConfig | None = None,
         clock: Callable[[], int] | None = None,
+        mix: MixCfg | None = None,
+        forced: ForcedCfg | None = None,
+        human: HumanCfg | None = None,
     ) -> None:
         self.queues = queues
         self.seeds = seeds
         self.n_slots = int(n_slots)
+        self.mix = mix
+        self.forced = forced
+        self.human = human
         self.cfg = cfg or EnvConfig()
+        if mix is not None:
+            self.cfg = dataclasses.replace(self.cfg, characters=tuple(mix.characters))
         self.t = 0
         self.clock = clock or (lambda: self.t)
         self.stats: collections.Counter = collections.Counter()
@@ -314,7 +357,22 @@ class SegmentSource:
             self.stats["practice/run_fallback"] += 1
         cfg = dataclasses.replace(self.cfg, on_capture=self.queues.sink(self.clock))
         self.stats["run"] += 1
-        return new_env(int(next(self.seeds)), cfg=cfg)
+        seed = int(next(self.seeds))
+        char = cfg.character or factory.CHARACTER
+        if self.mix is not None:
+            char = draw_character(seed, self.t, self.mix)
+            cfg = dataclasses.replace(cfg, character=char)
+            self.stats[f"run/{char}"] += 1
+        start = draw_start(seed, char, self.human)
+        if start is not None:
+            cfg = dataclasses.replace(cfg, human_start=start, on_capture=None)
+            self.stats["run/human"] += 1
+            return new_env(seed, cfg=cfg)
+        card = draw_forced(seed, char, self.forced)
+        if card is not None:
+            cfg = dataclasses.replace(cfg, forced_card=card, on_capture=None)
+            self.stats["run/forced"] += 1
+        return new_env(seed, cfg=cfg)
 
 
 def segment_for(cap: Capture, reseed: int, uid: int | None = None) -> Segment:
