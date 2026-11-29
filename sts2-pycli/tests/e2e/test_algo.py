@@ -17,6 +17,8 @@ import dataclasses
 import io
 import itertools
 import math
+import types
+import typing
 from dataclasses import dataclass
 
 import numpy as np
@@ -1647,6 +1649,101 @@ def test_t10_param_groups_partition_the_trainable_parameters() -> None:
     assert [g["lr"] for g in opt.param_groups] == [applied["trunk"], applied["value"]]
 
 
+def test_lr_input_splits_an_input_group_off_the_trunk() -> None:
+    """GH #1197 adapt phase: with `lr_input` set, the parameters under `input_roots`
+    (top-level names) form a third group "input", first; without it, two groups as before."""
+    net = _Net()
+    groups = algo.param_groups(
+        net, lr_trunk=0.0, lr_value=3e-4, lr_input=2e-4, input_roots=("emb",)
+    )
+    assert [g["name"] for g in groups] == ["input", "trunk", "value"]
+    assert [g["base_lr"] for g in groups] == [2e-4, 0.0, 3e-4]
+    name = {id(p): n for n, p in net.named_parameters()}
+    got = {g["name"]: sorted(name[id(p)] for p in g["params"]) for g in groups}
+    assert got["input"] == ["emb.weight"]
+    assert got["trunk"] == ["policy.bias", "policy.weight", "trunk.bias", "trunk.weight"]
+    assert all(n.startswith("value.") for n in got["value"])
+    # A root matches a whole top-level name, never a name prefix.
+    with pytest.raises(ValueError, match="input"):
+        algo.param_groups(net, lr_input=1e-4, input_roots=("em",))
+    with pytest.raises(ValueError, match="input"):
+        algo.param_groups(net, lr_input=1e-4)
+    # lr_input None: today's two groups, whatever the roots.
+    two = algo.param_groups(net, input_roots=("emb",))
+    assert [g["name"] for g in two] == ["trunk", "value"]
+    cfg = dataclasses.replace(S.DEFAULT, lr_input=2e-4)
+    opt = algo.make_optimizer(net, cfg=cfg, input_roots=("emb",))
+    applied = algo.set_lr(opt, 0.5)
+    assert applied == {
+        "input": pytest.approx(1e-4),
+        "trunk": pytest.approx(0.5e-4),
+        "value": pytest.approx(1.5e-4),
+    }
+
+
+class _MidNet(torch.nn.Module):
+    """The input root sits between trunk parameters in `named_parameters` order, so a
+    regroup that only re-split the saved index lists would mix parameters up."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.a = torch.nn.Linear(3, 3)
+        self.stem = torch.nn.Linear(3, 4)
+        self.b = torch.nn.Linear(4, 2)
+        self.value = torch.nn.Linear(2, 1)
+
+
+def _stepped(net: torch.nn.Module, opt: torch.optim.Optimizer, n: int, seed: int) -> None:
+    g = torch.Generator().manual_seed(seed)
+    for _ in range(n):
+        for p in net.parameters():
+            p.grad = torch.randn(p.shape, generator=g)
+        opt.step()
+
+
+def _state_by_name(net: torch.nn.Module, opt: torch.optim.Optimizer) -> dict[str, dict]:
+    st = opt.state
+    return {
+        n: {k: v.clone() if torch.is_tensor(v) else v for k, v in st[p].items()}
+        for n, p in net.named_parameters()
+        if p in st
+    }
+
+
+@pytest.mark.parametrize("direction", ["2to3", "3to2"])
+def test_optimizer_state_regroups_between_two_and_three_groups(direction: str) -> None:
+    """A state saved with 2 groups resumes into 3 (the adapt phase starts) and one saved
+    with 3 resumes into 2 (lr_input dropped again): every parameter keeps its own moments
+    and step count, matched by parameter, not by position."""
+    torch.manual_seed(0)
+    net = _MidNet()
+    roots = ("stem",)
+    three = dataclasses.replace(S.DEFAULT, lr_input=2e-4)
+    src_cfg, dst_cfg = (S.DEFAULT, three) if direction == "2to3" else (three, S.DEFAULT)
+    src = algo.make_optimizer(net, cfg=src_cfg, input_roots=roots)
+    _stepped(net, src, 3, seed=1)
+    want = _state_by_name(net, src)
+    saved = copy.deepcopy(src.state_dict())
+    dst = algo.make_optimizer(net, cfg=dst_cfg, input_roots=roots)
+    assert len(dst.param_groups) != len(saved["param_groups"])
+    algo.load_opt_state(dst, saved, net, input_roots=roots)
+    assert [g["name"] for g in dst.param_groups] == (
+        ["input", "trunk", "value"] if direction == "2to3" else ["trunk", "value"]
+    )
+    fresh = algo.make_optimizer(net, cfg=dst_cfg, input_roots=roots)
+    assert [g["base_lr"] for g in dst.param_groups] == [g["base_lr"] for g in fresh.param_groups]
+    got = _state_by_name(net, dst)
+    assert set(got) == set(want) == {n for n, _ in net.named_parameters()}
+    for n in want:
+        for k in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(torch.as_tensor(got[n][k]), torch.as_tensor(want[n][k])), (n, k)
+    _stepped(net, dst, 1, seed=2)  # and it steps on
+    # The same structure: a plain load, as before.
+    same = algo.make_optimizer(net, cfg=src_cfg, input_roots=roots)
+    algo.load_opt_state(same, saved, net, input_roots=roots)
+    assert _state_by_name(net, same).keys() == want.keys()
+
+
 def _adamw_first_step(p, g, lr, wd=1e-4, b1=0.9, b2=0.999, eps=1e-8):
     p = p.double() * (1 - lr * wd)
     m_hat = (1 - b1) * g.double() / (1 - b1)
@@ -2015,3 +2112,143 @@ def test_algo_state_protocol_guards() -> None:
         algo.AlgoState.from_dict({**d, "version": 99})
     with pytest.raises(ValueError):
         algo.AlgoState(n_types=4, teacher_types=np.ones(5, bool))
+
+
+# ── GH #1541: the probability floor ──────────────────────────────────────────
+
+
+def test_probability_floor_is_a_hinge_on_log_pi_below_the_floor() -> None:
+    """floor_w · Σ_a max(0, log p − log π(a)) on policy rows with a floor; its gradient
+    raises exactly the classes under the floor."""
+    b, a = 10, 5
+    rows = _loss_rows(b, a, seed=21, pi_frac=0.7, teacher=False, beta=0.0)
+    fp = torch.where(torch.arange(b) % 3 == 0, 0.0, 0.1)  # every third row: no floor
+    rows = dataclasses.replace(rows, floor_p=fp, floor_w=torch.full((b,), 0.4))
+    logits = (3.0 * torch.randn(b, a, generator=torch.Generator().manual_seed(21))).requires_grad_()
+    out = algo.ppo_losses(logits, torch.zeros(b), rows)
+    off = algo.ppo_losses(logits, torch.zeros(b), dataclasses.replace(rows, floor_p=None))
+    lp = algo.masked_log_softmax(logits, rows.n_classes)
+    cm = algo.class_mask(rows.n_classes, a)
+    on = rows.pi & (fp > 0)
+    gap = torch.where(cm & on[:, None], (torch.log(fp)[:, None] - lp).clamp_min(0.0), 0.0)
+    torch.testing.assert_close(out.loss - off.loss, 0.4 * gap.sum() / b)
+    assert int(out.stats["n_fl"]) == int(on.sum()) > 0
+    assert int(out.stats["fl_below"]) == int((gap > 0).sum()) > 0
+    assert int(off.stats["n_fl"]) == 0 and not float(off.stats["fl_loss"])
+    g = torch.autograd.grad(out.loss - off.loss, logits)[0]
+    below = gap > 0
+    assert (g[below] < 0).all()  # descent raises the logits under the floor
+    rows_off = ~on
+    assert (g[rows_off] == 0).all()
+
+
+def test_probability_floor_is_zero_above_the_floor_and_inert_off_policy() -> None:
+    b, a = 6, 4
+    rows = _loss_rows(b, a, seed=22, pi_frac=1.0, teacher=False, beta=0.0)
+    rows = dataclasses.replace(
+        rows,
+        n_classes=torch.full((b,), a),
+        action=torch.zeros(b, dtype=torch.long),
+        floor_p=torch.full((b,), 0.05),
+        floor_w=torch.full((b,), 1.0),
+    )
+    uniform = algo.ppo_losses(torch.zeros(b, a), torch.zeros(b), rows)
+    assert not float(uniform.stats["fl_loss"]) and not float(uniform.stats["fl_below"])
+    # A garbage row outside v (NaN floor, NaN logits) reaches neither loss nor stats.
+    g = _with_garbage_row(rows)
+    g = dataclasses.replace(
+        g,
+        floor_p=torch.cat([rows.floor_p, torch.tensor([NAN])]),
+        floor_w=torch.cat([rows.floor_w, torch.tensor([NAN])]),
+    )
+    lg = torch.cat([torch.zeros(b, a), torch.full((1, a), NAN)])
+    out = algo.ppo_losses(lg, torch.cat([torch.zeros(b), torch.tensor([NAN])]), g)
+    assert torch.isfinite(out.loss) and int(out.stats["n_fl"]) == b
+
+
+def test_stats_means_divide_the_floor_by_floored_rows() -> None:
+    m = algo.stats_means({"n_fl": torch.tensor(4.0), "fl_loss": torch.tensor(2.0),
+                          "fl_below": torch.tensor(6.0)})  # fmt: skip
+    assert (m["n_fl"], m["fl_loss"], m["fl_below"]) == (4, 0.5, 1.5)
+    assert math.isnan(algo.stats_means({"n_fl": 0.0, "fl_loss": 0.0})["fl_loss"])
+
+
+# ── the advantage filter (GH #1538) ──────────────────────────────────────
+
+
+def test_the_advantage_filter_keeps_rows_at_or_above_a_share_of_the_running_max() -> None:
+    adv = np.array([0.5, -0.004, 0.0051, np.nan, -1.0, 0.02])
+    trained = np.array([True, True, True, False, True, True])
+    keep, a_max, eta = algo.adv_filter_keep(adv, trained, None, frac=0.01)
+    assert a_max == pytest.approx(1.0) and eta == pytest.approx(
+        0.01
+    )  # the first iteration's own max
+    assert keep.tolist() == [True, False, False, False, True, True]
+    # Later iterations move the maximum by `ewma` of the way to their own.
+    keep, a_max, eta = algo.adv_filter_keep(adv * 0.2, trained, 1.0, frac=0.01)
+    assert a_max == pytest.approx(0.75 * 1.0 + 0.25 * 0.2) and eta == pytest.approx(0.008)
+    assert keep.tolist() == [True, False, False, False, True, False]
+    # frac 0 keeps every trained row, and never an untrained one.
+    assert algo.adv_filter_keep(adv, trained, None, frac=0.0)[0].tolist() == trained.tolist()
+
+
+def test_the_advantage_filter_without_trained_rows_keeps_its_maximum() -> None:
+    none = np.zeros(3, bool)
+    keep, a_max, eta = algo.adv_filter_keep(np.full(3, np.nan), none, 0.4, frac=0.01)
+    assert not keep.any() and a_max == pytest.approx(0.4) and math.isnan(eta)
+    assert math.isnan(algo.adv_filter_keep(np.full(3, np.nan), none, None, frac=0.01)[1])
+    with pytest.raises(ValueError, match="finite"):
+        algo.adv_filter_keep(np.array([np.nan]), np.array([True]), None, frac=0.01)
+
+
+def test_the_filters_maximum_is_saved_only_once_a_filtered_update_ran() -> None:
+    s = algo.AlgoState()
+    assert "adv_max" not in s.to_dict()  # an unfiltered state equals an older code's
+    ret = types.SimpleNamespace(adv=np.array([0.3, -0.001]), trained=np.array([True, True]))
+    keep, eta = s.filter_rows(typing.cast("algo.Returns", ret), 0.01)
+    assert keep.tolist() == [True, False] and eta == pytest.approx(0.003)
+    d = s.to_dict()
+    assert d["adv_max"] == pytest.approx(0.3)
+    assert algo.AlgoState.from_dict(d).adv_max == pytest.approx(0.3)
+    assert algo.AlgoState.from_dict({k: v for k, v in d.items() if k != "adv_max"}).adv_max is None
+
+
+def test_vf_coef_run_weights_only_the_run_rows_value_loss() -> None:
+    """`LossCfg.vf_coef_run` scales the value loss of run rows; combat rows keep
+    `vf_coef`, and the value stats keep `vf_coef` on every row."""
+    from ppo.e2e.contracts import COMBAT_DTYPES
+
+    rows = _loss_rows(40, 5, seed=31)
+    combat = torch.isin(rows.dtype, torch.tensor(sorted(COMBAT_DTYPES)))
+    assert 0 < int(combat.sum()) < 40
+    value = torch.randn(40, generator=torch.Generator().manual_seed(32), requires_grad=True)
+    base = algo.ppo_losses(None, value, rows, policy_on=False)
+    run = algo.ppo_losses(
+        None, value, rows, policy_on=False, cfg=algo.LossCfg(vf_coef=0.5, vf_coef_run=2.0)
+    )
+    sq = (value.detach() - rows.target) ** 2
+    torch.testing.assert_close(base.loss, (0.5 * sq).sum() / 40)
+    want = (torch.where(combat, 0.5, 2.0) * sq).sum() / 40
+    torch.testing.assert_close(run.loss, want)
+    for k in ("vloss", "vloss_t", "n_v"):
+        torch.testing.assert_close(run.stats[k], base.stats[k])
+    (g,) = torch.autograd.grad(run.loss, value)
+    (g0,) = torch.autograd.grad(base.loss, value)
+    torch.testing.assert_close(g[combat], g0[combat])
+    torch.testing.assert_close(g[~combat], 4 * g0[~combat])
+    # equal to vf_coef: the same loss as unset
+    same = algo.ppo_losses(
+        None, value, rows, policy_on=False, cfg=algo.LossCfg(vf_coef=0.5, vf_coef_run=0.5)
+    )
+    torch.testing.assert_close(same.loss, base.loss)
+
+
+def test_learner_vf_coef_run_flag_reaches_the_loss_cfg() -> None:
+    from ppo.e2e import learner, update
+
+    assert update.loss_cfg(learner.Cfg(save_dir="")).vf_coef_run is None
+    args = learner.build_parser().parse_args(
+        [learner.OC.LEARNER_SUBCOMMAND, learner.OC.FLAG_SAVE_DIR, "x", "--vf-coef-run", "2.0"]
+    )
+    cfg = learner.cfg_from_args(args)
+    assert update.loss_cfg(cfg).vf_coef_run == pytest.approx(2.0)

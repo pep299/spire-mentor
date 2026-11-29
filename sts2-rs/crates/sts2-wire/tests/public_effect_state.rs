@@ -49,6 +49,7 @@ fn generated_card_templates_use_the_same_instance_decoder() {
         &&card,
         sts2_core::CardUid::new(99).unwrap(),
         "$.cards[0]",
+        sts2_core::GameVersion::V0_111_0,
     )
     .unwrap();
     assert_eq!(decoded.uid.get(), 99);
@@ -57,7 +58,7 @@ fn generated_card_templates_use_the_same_instance_decoder() {
         decoded.combat_var(sts2_core::cards::VarKey::WitherFakeUpgradeLevel),
         3
     );
-    assert_eq!(decoded.base_damage, 12);
+    assert_eq!(decoded.base_damage, 3);
 }
 
 #[test]
@@ -318,7 +319,8 @@ fn nested_block_cards_keep_distinct_play_tags_across_choices() {
 #[test]
 fn effect_history_and_active_source_distinguish_search_states() {
     let mut value = fixture();
-    value["game_version"] = json!("0.111.0");
+    value["player"]["cards_started_this_turn"] = json!([0, 0, 0, 0, 0]);
+    value["player"]["block_gained_card_plays_this_turn"] = json!([]);
     let state = rebuild(&value);
     let baseline = sts2_core::search_hash(&state);
     let mut changed = state.clone();

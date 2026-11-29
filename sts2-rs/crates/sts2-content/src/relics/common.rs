@@ -543,6 +543,7 @@ fn listener_potion_belt(rs: &mut RunState) -> EffectResult {
         return EffectResult::NotImplemented;
     }
     rs.gain_potion_slots(POTION_BELT_SLOTS);
+    rs.settle_waiting_potions();
     EffectResult::Resolved
 }
 
@@ -2124,6 +2125,7 @@ mod tests {
             card_type,
             target_type: TargetType::Self_,
             upgraded: false,
+            extra_upgrades: 0,
             base_damage: 0,
             base_block: 0,
             combat_vars: sts2_core::cards::CombatVars::new(),
@@ -2533,6 +2535,38 @@ mod tests {
         assert_eq!(
             potions, 2,
             "both rewards must reach the drain so they roll on the Rewards stream"
+        );
+    }
+
+    /// The rest-site rewards are listed (and so populated, RewardsSet.cs:135)
+    /// in relic acquisition order: C# `Hook.ModifyRestSiteHealRewards` walks
+    /// `IterateHookListeners` (Hook.cs:2118). Dream Catcher obtained before
+    /// Tiny Mailbox rolls its card before the two potions; the dispatch ran
+    /// in `RelicId` order and always put the potions first, shifting both
+    /// rolls on the Rewards stream (Spire Bench seed 180000892).
+    #[test]
+    fn rest_site_rewards_follow_relic_acquisition_order() {
+        crate::relics::dispatch::ensure_installed();
+        let kinds = |relics: &[RelicId]| {
+            let mut rs = RunState::new();
+            rs.relics = relics.to_vec();
+            let mut rewards: Vec<Reward> = Vec::new();
+            let _ = sts2_core::run_effects::dispatch_modify_rest_site_heal_rewards(
+                &mut rs,
+                &mut rewards,
+            );
+            rewards
+                .iter()
+                .map(|r| matches!(r, Reward::Card(_)))
+                .collect::<Vec<bool>>()
+        };
+        assert_eq!(
+            kinds(&[RelicId::DreamCatcher, RelicId::TinyMailbox]),
+            vec![true, false, false]
+        );
+        assert_eq!(
+            kinds(&[RelicId::TinyMailbox, RelicId::DreamCatcher]),
+            vec![false, false, true]
         );
     }
 

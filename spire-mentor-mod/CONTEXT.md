@@ -24,6 +24,10 @@ _Avoid_: API, interface, wire format
 The mode where the bridge acts on the advisor's recommendations itself, without a human in the loop.
 _Avoid_: bot mode, auto, AI mode
 
+**Attach**:
+Handing a run already in progress to **Autopilot** (`spirementor attach`), so the connected bridge agent plays it from the current floor without the main menu or `run_config`. The way back after an F8 takeover; Autopilot otherwise only plays runs it started from the menu.
+_Avoid_: resume (that is the game's own Continue), reconnect
+
 **Autobattle**:
 Autoplay limited to the fights: the AI plays every combat, and every run-level decision waits for the human, with a chip saying what changed since the last one. The in-game twin of the workbench's autobattle mode.
 _Avoid_: auto-battler, combat autoplay
@@ -33,7 +37,7 @@ The mod's one in-game control, docked under the right end of the game's top bar 
 _Avoid_: toolbar, strip, pill (the 0.9 layout)
 
 **Advisor brain**:
-Which AI answers the advice, chosen by the player: **Search** (MCTS for the fights, the PPO run policy for the screens; the default) or **Instinct** (the end-to-end net, no search, every decision). Sent as `brain` on every advice request; the advisor decides per request whether Instinct can play it and says so when it cannot (`PROTOCOL.md` section 5, v5.2).
+Which AI answers the advice: **Instinct** (the end-to-end net, no search, every decision), the only one a player gets, with **Search** (MCTS for the fights, the PPO run policy for the screens) as its fallback wherever Instinct cannot answer. Sent as `brain` on every advice request; the advisor decides per request whether Instinct can play it and says so when it cannot (`PROTOCOL.md` section 5, v5.2). Only test tooling forces Search (`--spire-mentor-brain`, `advisor_brain` in the conf).
 _Avoid_: mode (that is Off / Advisor / Autopilot), style (Hints / Coach)
 
 **AI partner**:

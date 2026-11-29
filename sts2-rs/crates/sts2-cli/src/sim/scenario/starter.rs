@@ -166,7 +166,7 @@ pub fn build_state_with_ascension(
         relics: Vec::new().into(),
         potions: Vec::new(),
         player: player_state,
-        allies: SmallVec::new(),
+        allies: Vec::new(),
         enemy_uids: SmallVec::new(),
         pending_choice: None,
         resolving_card: None,
@@ -184,6 +184,7 @@ pub fn build_state_with_ascension(
         pending_autoplay_resume: None,
         autoplay_inline_resolve: false,
         vakuu_selector: false,
+        interactive_turn_start_picks: false,
         pending_curse_choice: None,
         pending_potion_hook_resume: None,
         pending_enemy_exec_resume: None,
@@ -220,11 +221,14 @@ pub fn build_state_with_ascension(
         is_boss: false,
         act_index: 1,
         total_floor: 0,
+        game_mode: sts2_core::GameMode::Standard,
+        dominion: None,
         active_attack: None,
         energy_wasted: 0,
         cards_drawn: 0,
         pending_run_gold_loss: 0,
         last_drawn_card: None,
+        enemy_turn_end_last_participant: None,
     };
 
     // Monsters are spawned exactly as a real run spawns them (GH #762):
