@@ -830,6 +830,7 @@ public class SimCombatHandler : IRoomHandler, IHandler
                 ["powers"] = creature?.Powers.Select(SimStateExtractor.SerializePower).ToList()
                              ?? new List<Dictionary<string, object?>>(),
                 ["cards_played_this_turn"] = CountCardsPlayedThisTurn(combatState, creature),
+                ["shivs_played_this_turn"] = SimCombatLog.ShivsPlayedThisTurn(combatState, creature),
                 ["bound_card_played_this_turn"] = BoundCardPlayedThisTurn(combatState, creature),
                 ["hp_lost_this_turn"] = SimCombatLog.LostHpThisTurn(creature),
                 // History counts a rebuilt board cannot redo (GH #989): Tear
@@ -847,6 +848,8 @@ public class SimCombatHandler : IRoomHandler, IHandler
                 ["discards_this_turn"] = SimCombatLog.DiscardsThisTurn(creature),
                 ["cards_drawn_this_combat"] = SimCombatLog.CardsDrawnThisCombat(creature),
                 ["cards_generated_this_combat"] = SimCombatLog.CardsGeneratedThisCombat(creature),
+                // Gold Axe's finished plays, the host's key (GH #1907).
+                ["card_plays_finished_this_combat"] = SimCombatLog.CardPlaysFinishedThisCombat(creature),
                 // TurnNumber - RoundNumber: the turn-number gates read the
                 // turn, and a rebuilt board otherwise sets it to the round.
                 ["extra_turns_taken_this_combat"] = ExtraTurnsTakenThisCombat(pcs, combatState),
@@ -987,6 +990,7 @@ public class SimCombatHandler : IRoomHandler, IHandler
                     ["discards_this_turn"] = SimCombatLog.DiscardsThisTurn(c),
                     ["cards_drawn_this_combat"] = SimCombatLog.CardsDrawnThisCombat(c),
                     ["cards_generated_this_combat"] = SimCombatLog.CardsGeneratedThisCombat(c),
+                    ["card_plays_finished_this_combat"] = SimCombatLog.CardPlaysFinishedThisCombat(c),
                     ["extra_turns_taken_this_combat"] = ExtraTurnsTakenThisCombat(
                         pcs, CombatManager.Instance.DebugOnlyGetState()),
                     // Their belt, slot by slot as ours is: a replay plays a

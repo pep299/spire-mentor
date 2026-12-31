@@ -95,6 +95,12 @@ OBSERVE_ENV = "STS2_MIRROR_OBSERVE"
 #: Env override for the forensic JSONL path.
 LOG_ENV = "STS2_MIRROR_LOG"
 
+#: Env cap on the divergence log, in MB (default 2048; 0 means no cap). A
+#: mirror blind to the world's dice (Spire Bench, a keyed host) diverges at
+#: most decisions, and every worker of a run appended ~1 MB/s to one shared
+#: file until it reached 33 GB. Past the cap, records are dropped.
+LOG_MAX_ENV = "STS2_MIRROR_LOG_MAX_MB"
+
 #: Env flag that arms the engine's damage-source trace and attaches the rows
 #: for the diverging step to every divergence record. GH #368.1 — an HP desync
 #: names the amount and never the cause, and the mirror re-imposes reality one
@@ -102,6 +108,9 @@ LOG_ENV = "STS2_MIRROR_LOG"
 #: default: it makes the records substantially larger, and the sweeps that do
 #: NOT need it should not pay for it.
 DAMAGE_TRACE_ENV = "STS2_MIRROR_DAMAGE_TRACE"
+#: The host's switch for real turn-start screens (Entropy's pick). A keyed
+#: host pauses without it; a driver of one sets it (``bench_agents``).
+INTERACTIVE_PICKS_ENV = "STS2_INTERACTIVE_TURN_START_PICKS"
 
 
 class MirrorPolicy(StrEnum):
@@ -616,6 +625,10 @@ class CombatMirror:
             run id) so a sweep's divergences can be attributed.
         log_path: Forensic JSONL destination. Defaults to
             ``logs/diag/mirror_divergences.jsonl``.
+        turn_start_picks: Does the world open a turn-start pick (Entropy's
+            transform) as a real screen? The real game always does; a headless
+            host does with its game modes on (``game_modes``), which is what
+            ``None`` reads.
     """
 
     def __init__(
@@ -625,6 +638,7 @@ class CombatMirror:
         policy: MirrorPolicy | None = None,
         label: str = "",
         log_path: str | Path | None = None,
+        turn_start_picks: bool | None = None,
         _core: Any | None = None,
     ) -> None:
         import sts2_rs
@@ -642,6 +656,13 @@ class CombatMirror:
         self._core = _core or sts2_rs.CombatMirrorCore(
             self.policy.value, label, os.environ.get(DAMAGE_TRACE_ENV) == "1"
         )
+        if turn_start_picks is None:
+            turn_start_picks = os.environ.get(INTERACTIVE_PICKS_ENV) == "1"
+        if _core is None and turn_start_picks:
+            # The world pauses for every turn-start pick, so the mirror must
+            # from the first fight on, not only after it recognizes one
+            # (GH #1998).
+            self._core.interactive_turn_start_picks = True
         # The world's own wire object, for :attr:`wire`; the core keeps a
         # JSON copy for its reports. `_wire_generation` says which call's
         # wire the core last adopted.
@@ -1196,9 +1217,31 @@ class CombatMirror:
         self._call("diverge", message, kind, paths, extra)
 
 
+#: Logs this process stopped writing at their cap (each gets one marker).
+_CAPPED: set[Path] = set()
+
+
+def _log_cap_bytes() -> int | None:
+    mb = float(os.environ.get(LOG_MAX_ENV, "2048"))
+    return None if mb <= 0 else int(mb * 1024 * 1024)
+
+
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
-    """Append one forensic record. Best-effort: never masks the divergence."""
+    """Append one forensic record. Best-effort: never masks the divergence.
+
+    Nothing is written once the file has reached the cap (:data:`LOG_MAX_ENV`).
+    """
     try:
+        cap = _log_cap_bytes()
+        if cap is not None and path.exists() and path.stat().st_size >= cap:
+            if path not in _CAPPED:
+                # One marker, so a count of this log is not read as complete.
+                _CAPPED.add(path)
+                with path.open("a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps({"ts": time.time(), "capped": True, "cap_bytes": cap}) + "\n"
+                    )
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, default=str) + "\n")

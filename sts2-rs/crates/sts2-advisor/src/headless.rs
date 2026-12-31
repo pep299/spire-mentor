@@ -185,6 +185,12 @@ fn translate_card(card: &Value, index: usize, hand: bool) -> Value {
             out[key] = v.clone();
         }
     }
+    if get(card, "will_retain") == true {
+        out["will_retain"] = json!(true);
+    }
+    if let Some(rider) = get(card, "tinker_time_rider").as_str() {
+        out["tinker_time_rider"] = json!(rider);
+    }
     if let Value::Object(stats) = get(card, "stats") {
         let clean: Map<String, Value> = stats
             .iter()
@@ -287,7 +293,9 @@ fn translate_relics(relics: &[Value]) -> Value {
 /// `_translate_intent`.
 fn translate_intent(intent: &Value) -> Value {
     let mut out = json!({"type": get(intent, "intent_type")});
-    for key in ["damage", "hits"] {
+    // `base_damage`: the move's number before modifiers, as the headless
+    // host sends it (GH #1708, #1709); `translate` reads it as `base_amount`.
+    for key in ["damage", "hits", "base_damage"] {
         let v = get(intent, key);
         if !v.is_null() {
             out[key] = v.clone();
@@ -479,6 +487,7 @@ fn translate_ally(a: &Value, next: &mut usize) -> Value {
             "extra_turns_taken_this_combat",
             "cards_drawn_this_combat",
             "cards_generated_this_combat",
+            "card_plays_finished_this_combat",
         ] {
             if truthy(get(a, key)) {
                 ally[key] = get(a, key).clone();
@@ -584,9 +593,13 @@ pub fn to_headless_combat_play(state: &Value) -> Result<Value, HeadlessError> {
         "extra_turns_taken_this_combat",
         "cards_drawn_this_combat",
         "cards_generated_this_combat",
+        "card_plays_finished_this_combat",
         "discards_this_turn",
     ] {
         player_out[key] = get(player, key).clone();
+    }
+    if let Some(shivs) = get(player, "shivs_played_this_turn").as_i64() {
+        player_out["shivs_played_this_turn"] = json!(shivs.max(0));
     }
     let slot_count = get(run_state, "potion_slot_count");
     if is_int(slot_count) {
@@ -677,17 +690,20 @@ pub fn to_headless_combat_play(state: &Value) -> Result<Value, HeadlessError> {
 }
 
 /// `envelope_game_version`, `None` for the legacy build (v0.107.1): the
-/// build named on the envelope, a hotfix as its base build.
+/// build the game named on the envelope plays on
+/// ([`GameVersion::for_live_game`]), a hotfix its base build and a game
+/// newer than every engine build the newest one.
 ///
 /// # Errors
 ///
-/// [`HeadlessError::GameVersion`] for a build outside the supported set.
+/// [`HeadlessError::GameVersion`] for a build older than every supported
+/// one, or a value that is not a build.
 pub fn game_version(msg: &Value) -> Result<Option<&'static str>, HeadlessError> {
     use sts2_core::game_version::GameVersion;
     match get(msg, "game_version") {
         Value::Null => Ok(None),
         Value::String(s) if s.trim().is_empty() => Ok(None),
-        Value::String(s) => match s.parse::<GameVersion>() {
+        Value::String(s) => match GameVersion::for_live_game(s) {
             Ok(GameVersion::V0_107_1) => Ok(None),
             Ok(v) => Ok(Some(v.as_str())),
             Err(_) => Err(unsupported_game_version(get(msg, "game_version"))),
@@ -724,6 +740,23 @@ mod tests {
         );
         let other = translate_relic(&json!({"id": "PEN_NIB", "name": "Pen Nib", "counter": 7}));
         assert_eq!(other["counter"], json!(7));
+    }
+
+    /// GH #1709: an attack's base damage (C# `AttackIntent.DamageCalc()`)
+    /// rides along with the shown number, as on the headless host's board
+    /// (#1708), for `translate` to read as the intent's `base_amount`.
+    #[test]
+    fn an_attack_intent_keeps_its_base_damage() {
+        let shown_zero = translate_intent(&json!({
+            "kind": "SingleAttackIntent", "intent_type": "Attack",
+            "damage": 0, "hits": 1, "total_damage": 0, "base_damage": 12,
+        }));
+        assert_eq!(
+            shown_zero,
+            json!({"type": "Attack", "damage": 0, "hits": 1, "base_damage": 12})
+        );
+        let buff = translate_intent(&json!({"kind": "BuffIntent", "intent_type": "Buff"}));
+        assert_eq!(buff, json!({"type": "Buff"}));
     }
 
     /// A melted Kusarigama keeps the count it melted with, in C# and in the
@@ -783,8 +816,8 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "Spire Mentor's advisor does not support game version 'v0.99.0' (supported: \
-             v0.107.1, v0.111.0, v0.113.0). Update the advisor, or switch the game to a \
-             supported build in Steam (Properties > Betas)."
+             v0.107.1, v0.111.0, v0.113.0, v0.114.0, v0.115.0). Update the advisor, or switch the game to \
+             a supported build in Steam (Properties > Betas)."
         );
     }
 }

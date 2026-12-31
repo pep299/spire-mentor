@@ -287,6 +287,37 @@ internal class LocLookup
     /// </summary>
     public string CardText(CardModel card)
     {
+        // The game fills a counted value's shown number before it draws the
+        // card (NCard calls CardModel.UpdateDynamicVarPreview): Pull From
+        // Below's "(Hits N times)" is the live count, which the bare
+        // description left at 0. The plain CalculatedVar is filled here: its
+        // preview is Calculate(null) and runs no hooks (CalculatedVar.cs).
+        // The damage and block subclasses keep their unmodified text.
+        //
+        // From v0.113.0 a hit count is a type of its own (HitCountVar, and
+        // CalculatedHitCountVar for the counted ones: Pull From Below moved
+        // to it, so the fill above no longer reached it). Its preview is the
+        // count after ModifyAttackHitCount, which only Thumbscrew overrides
+        // (one more hit on a multi-hit Attack; it reads the card and
+        // changes nothing). The game runs that hook for a card in hand or
+        // in play (CardModel.UpdateDynamicVarPreview), and so does this.
+        try
+        {
+#if GAME_V0113
+            bool hitHooks = card.CombatState != null && card.Pile?.Type is PileType.Hand or PileType.Play;
+#endif
+            foreach (var dv in card.DynamicVars.Values)
+            {
+                if (dv.GetType() == typeof(MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedVar))
+                    dv.UpdateCardPreview(card, CardPreviewMode.None, null, false);
+#if GAME_V0113
+                else if (dv is MegaCrit.Sts2.Core.Localization.DynamicVars.HitCountVar
+                         or MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedHitCountVar)
+                    dv.UpdateCardPreview(card, CardPreviewMode.None, null, hitHooks);
+#endif
+            }
+        }
+        catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
         try { return StripBBCode(card.GetDescriptionForPile(card.Pile?.Type ?? PileType.None)); }
         catch (Exception) { return Bilingual("cards", card.Id.Entry + ".description"); }
     }
@@ -356,9 +387,13 @@ internal class LocLookup
 /// through map navigation, combat, events, rest sites, shops, and act transitions.
 /// Drives the engine forward until it hits a "decision point" requiring external input.
 /// </summary>
-public class RunSimulator
+public partial class RunSimulator
 {
-#if GAME_V0113
+#if GAME_V0114
+    // v0.114.0 adds SerializableRunV21ToV22, so it writes v22. Checked first:
+    // v0.114.0 also defines GAME_V0113 and GAME_V0111.
+    private const int CurrentSaveSchemaVersion = 22;
+#elif GAME_V0113
     // v0.113.0 adds SerializableRunV20ToV21 (Saves.Migrations.SerializableRuns),
     // so it writes v21. Checked before GAME_V0111, which v0.113.0 also defines.
     private const int CurrentSaveSchemaVersion = 21;
@@ -437,6 +472,7 @@ public class RunSimulator
     {
         ReleaseCardReward(_pendingCardReward);
         _pendingCardReward = null;
+        _openCardRewardEntry = null;
         foreach (var r in _queuedCardRewards) ReleaseCardReward(r);
         _queuedCardRewards.Clear();
     }
@@ -498,6 +534,11 @@ public class RunSimulator
     // room entry. Null when no reward screen is open.
     private sealed record RewardEntry(int Index, Reward? Reward, RelicModel? ChestRelic);
     private List<RewardEntry>? _rewardScreen;
+    // GH #2089: the reward-screen entry whose card reward is open. Skipping
+    // that card reward puts the entry back on the screen, as in the game: the
+    // Skip button is EndSelectionAndDoNotCompleteReward, so CardReward.OnSelect
+    // returns false and NRewardButton.GetReward re-enables the button.
+    private RewardEntry? _openCardRewardEntry;
     // GH #1296: a reward screen an event, relic or rest site opened
     // (RewardsCmd.OfferCustom → RewardsSet.Offer → testSelector). The selector
     // awaits `Choice` while the client takes or skips; the game task that
@@ -662,7 +703,7 @@ public class RunSimulator
             // which canonicalizes) treat them identically. Using the game's own
             // helper guarantees byte-for-byte parity with the real seeding path.
             var seedStr = seed != null
-                ? SeedHelper.CanonicalizeSeed(seed)
+                ? (ExperimentHooks.RawSeed ? seed : SeedHelper.CanonicalizeSeed(seed))
                 : "headless_" + DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             Log($"Creating RunState with seed={seedStr}");
 
@@ -970,7 +1011,7 @@ public class RunSimulator
         var vars = new Dictionary<string, object?>();
         if (relic != null)
         {
-            try { foreach (var dv in relic.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+            try { foreach (var dv in relic.DynamicVars.Values) vars[dv.Name] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
         }
         var d = new Dictionary<string, object?>
         {
@@ -995,7 +1036,7 @@ public class RunSimulator
         var vars = new Dictionary<string, object?>();
         if (potion != null)
         {
-            try { foreach (var dv in potion.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+            try { foreach (var dv in potion.DynamicVars.Values) vars[dv.Name] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
         }
         var d = new Dictionary<string, object?>
         {
@@ -1079,7 +1120,7 @@ public class RunSimulator
             {
                 var cm = c.ToMutable();
                 var stats = new Dictionary<string, object?>();
-                try { foreach (var dv in cm.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+                try { foreach (var dv in cm.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 cards.Add(new Dictionary<string, object?>
                 {
                     ["id"] = c.Id.Entry,
@@ -1397,7 +1438,23 @@ public class RunSimulator
                 // Add new cards via RunState.CreateCard (sets Owner + registers)
                 foreach (var cEl in deckEl.EnumerateArray())
                 {
-                    var id = cEl.GetString();
+                    // A card that carries saved properties comes as an object,
+                    // {"id": "MAD_SCIENCE+1", "props": {"TinkerTimeType": "Skill",
+                    // "TinkerTimeRider": "Wisdom"}}: the card's [SavedProperty]
+                    // values, set before the upgrade as CardModel.FromSerializable
+                    // does (CardModel.cs:2246-2267). Without them a Mad Science is
+                    // created with TinkerTimeType None, a dead card the view shows
+                    // as "??????" (MadScience.cs:195-207), and The Scythe or
+                    // Genetic Algorithm lose their growth.
+                    System.Text.Json.JsonElement? propsEl = null;
+                    string? id;
+                    if (cEl.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    {
+                        id = cEl.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+                        if (cEl.TryGetProperty("props", out var pEl)) propsEl = pEl;
+                    }
+                    else
+                        id = cEl.GetString();
                     if (id == null) continue;
                     // Sweep v2: optional "+1" upgrade marker ("BASH+1").
                     // Applied through the canonical save-load path:
@@ -1447,6 +1504,12 @@ public class RunSimulator
                     if (canonical != null)
                     {
                         var card = _runState.CreateCard(canonical, player);
+                        if (propsEl is { } pe)
+                        {
+                            var bad = SetSavedCardProps(card, pe);
+                            if (bad != null)
+                                return Error($"card '{id}': {bad}");
+                        }
                         for (int i = 0; i < upgrades && card.CurrentUpgradeLevel < card.MaxUpgradeLevel; i++)
                         {
                             card.UpgradeInternal();
@@ -1710,12 +1773,30 @@ public class RunSimulator
                     ["potion_index"] = i,
                     ["usable"] = open
                         && potion.Usage == MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime
-                        && potion.PassesCustomUsabilityCheck,
+                        && UsableOutOfCombat(potion),
                     ["discardable"] = open,
                 });
             }
             return new Dictionary<string, object?> { ["type"] = "ok", ["slots"] = slots };
         });
+
+    /// <summary>
+    /// The potion popup's Use test outside combat. FoulPotion's own check
+    /// (<c>PassesCustomUsabilityCheck</c>) asks <c>GetFoulPotionMerchantTarget</c>
+    /// for the merchant's button, a Godot node a headless run never has, so
+    /// it always said no. In the game the button is there whenever the player
+    /// stands in a shop (or the Fake Merchant's event) with the inventory
+    /// closed, which they can always arrange: the throw is legal there and
+    /// pays the Gold var (<c>FoulPotion.OnUse</c>, <c>PlayerCmd.GainGold</c>).
+    /// </summary>
+    private bool UsableOutOfCombat(PotionModel potion)
+    {
+        if (potion is MegaCrit.Sts2.Core.Models.Potions.FoulPotion && !CombatManager.Instance.IsInProgress)
+        {
+            return _runState?.CurrentRoom is MerchantRoom || OpenFakeMerchant() != null;
+        }
+        return potion.PassesCustomUsabilityCheck;
+    }
 
     private Dictionary<string, object?> LegalActionsImpl()
     {
@@ -1871,6 +1952,16 @@ public class RunSimulator
     //   victory flag   : player.Creature.IsDead == false at combat exit
     public Dictionary<string, object?> GetState() =>
         _gameThread.Submit(GetStateImpl);
+
+    // GH #2211: the shipped mod, hosted (<see cref="ModInHost"/>).
+    public Dictionary<string, object?> ModHost(int port) => _gameThread.Submit(() => ModInHost.Host(port));
+    public Dictionary<string, object?> ModMode(string mode) => _gameThread.Submit(() => ModInHost.SetMode(mode));
+    public Dictionary<string, object?> ModPump() => _gameThread.Submit(ModInHost.Pump);
+
+    public Dictionary<string, object?> ModBoard() =>
+        _gameThread.Submit(() => _runState == null
+            ? Error("No run in progress")
+            : ModInHost.Board(_runState.Players[0]));
 
     private Dictionary<string, object?> GetStateImpl()
     {
@@ -2088,6 +2179,22 @@ public class RunSimulator
                     : (player.Character?.Id.Entry == "NECROBINDER"
                         ? new Dictionary<string, object?> { ["alive"] = false }
                         : null),
+#if GAME_V0113
+                // v0.113.0 Wuppy pet (GH #1522, parity surface): it soaks
+                // every powered attack on its owner, so its HP is the state a
+                // Wuppy run turns on. A dead one stays in the fight
+                // (WuppysLoyaltyPower), so it is sent with its max HP; no
+                // Wuppy, no key value. The engine's twin is `player.wuppy`.
+                ["wuppy"] = pcs?.GetPet<MegaCrit.Sts2.Core.Models.Monsters.Wuppy>() is { } wuppyPet
+                    ? new Dictionary<string, object?>
+                    {
+                        ["hp"] = wuppyPet.CurrentHp,
+                        ["max_hp"] = wuppyPet.MaxHp,
+                        ["block"] = wuppyPet.Block,
+                        ["alive"] = wuppyPet.IsAlive,
+                    }
+                    : null,
+#endif
             };
 #if GAME_V0113
             AppendDreadCombatState(state, combatState);
@@ -2871,7 +2978,7 @@ public class RunSimulator
         // by a start-of-turn power. Tools of the Trade's AfterPlayerTurnStart draws
         // +1 and opens a FromHandForDiscard choice at the *next* turn's start, which
         // PlayerCmd.EndTurn drives into before the play phase opens. That pauses the
-        // turn-start sequence (a WaitUntilQueue TCS) with IsPlayPhase still false and
+        // turn-start sequence (an awaited TCS) with IsPlayPhase still false and
         // the player alive — exactly the "stuck" shape below. The old code then
         // cancelled and re-ran PlayerCmd.EndTurn, which executed the enemy turn a
         // SECOND time, double-applying enemy damage (e.g. the seed-82 SlitheringStrangler
@@ -2889,7 +2996,7 @@ public class RunSimulator
             // makes the executor LOOK idle mid-turn with no pending
             // selection), and the cancel+retry then double-ran the enemy
             // turn — the trace-corruption class behind ~20 sweep seeds
-            // (famD/famF triage 2026-06-09). A real WaitUntilQueue deadlock
+            // (famD/famF triage 2026-06-09). A real end-of-turn deadlock
             // stays deadlocked forever, so waiting 10x longer costs only
             // latency on the (rare) genuine-deadlock path.
             const int idleStreakRequired = 500;
@@ -2906,7 +3013,7 @@ public class RunSimulator
                 Thread.Sleep(1);
             }
 
-            // If STILL stuck, the WaitUntilQueue TCS is likely deadlocked.
+            // If STILL stuck, the end-of-turn sequence is likely deadlocked.
             // Cancel the ActionExecutor to break out, then re-trigger EndTurn.
             if (CombatManager.Instance.IsInProgress && !IsPlayPhase()
                 && !player.Creature.IsDead && !_cardSelector.HasPending)
@@ -3109,7 +3216,21 @@ public class RunSimulator
             DrainRestSiteTaskIfDue();
             return DetectDecisionPoint();
         }
-        if (_pendingCardReward != null)
+        if (_pendingCardReward != null && _rewardScreen != null
+            && _openCardRewardEntry is { } opened && opened.Reward == _pendingCardReward)
+        {
+            // GH #2089: back on the reward screen, under its first index. The
+            // game's OnSelect drops the RelicObtained handler on every exit
+            // (CardReward.cs:293) and writes no history for a skip; leaving the
+            // screen later runs OnSkipped (DoProceedFromRewards).
+            Log("Skipping card reward: it stays on the reward screen");
+            ReleaseCardReward(_pendingCardReward);
+            int at = _rewardScreen.FindIndex(e => e.Index > opened.Index);
+            _rewardScreen.Insert(at < 0 ? _rewardScreen.Count : at, opened);
+            _openCardRewardEntry = null;
+            _pendingCardReward = _queuedCardRewards.Count > 0 ? _queuedCardRewards.Dequeue() : null;
+        }
+        else if (_pendingCardReward != null)
         {
             Log("Skipping card reward");
             _pendingCardReward.OnSkipped();
@@ -3981,7 +4102,7 @@ public class RunSimulator
                 ["cards"] = bundle.Select(card =>
                 {
                     var stats = new Dictionary<string, object?>();
-                    try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+                    try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                     return new Dictionary<string, object?>
                     {
                         ["id"] = card.Id.ToString(),
@@ -4011,7 +4132,7 @@ public class RunSimulator
             var cards = rewardCards.Select((cr, i) =>
             {
                 var stats = new Dictionary<string, object?>();
-                try { foreach (var dv in cr.Card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+                try { foreach (var dv in cr.Card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 var info = new Dictionary<string, object?>
                 {
                     ["index"] = i,
@@ -4049,7 +4170,7 @@ public class RunSimulator
             var opts = _cardSelector.PendingOptions.Select((card, i) =>
             {
                 var stats = new Dictionary<string, object?>();
-                try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+                try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 var opt = new Dictionary<string, object?>
                 {
                     ["index"] = i,
@@ -4069,6 +4190,7 @@ public class RunSimulator
                 if (card.Enchantment != null)
                 {
                     opt["enchantment"] = _loc.Bilingual("enchantments", card.Enchantment.Id.Entry + ".title");
+                    if (Referee.Keyed) opt["enchantment_id"] = card.Enchantment.Id.Entry;
                     try { if (card.Enchantment.Amount != 0) opt["enchantment_amount"] = card.Enchantment.Amount; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 }
                 return opt;
@@ -4426,7 +4548,7 @@ public class RunSimulator
             ["act"] = _runState.CurrentActIndex + 1,
             ["act_name"] = _loc.Act(_runState.Act?.Id.Entry ?? "OVERGROWTH"),
             ["floor"] = _runState.ActFloor,
-        };
+        }.Keyed("act_id", _runState.Act?.Id.Entry ?? "OVERGROWTH");
     }
 
     /// The TinkerTime rider effect of a Mad Science card (Sapping / Violence /
@@ -4610,13 +4732,24 @@ public class RunSimulator
             if (vars == null) return null;
             var d = new Dictionary<string, object?>();
             foreach (var dv in vars)
-                d[dv.Name] = (int)dv.BaseValue;
+                d[dv.Name] = TextVars.Shown(dv.BaseValue);
             // Skittish blocks once a turn and keeps whether it did in private
             // data, behind a public getter; a rebuilt board let it block a
             // second time (GH #989). Not a DynamicVar, but carried as one.
             if (pw.GetType().Name == "SkittishPower"
                 && pw.GetType().GetProperty("HasGainedBlockThisTurn")?.GetValue(pw) is bool gained)
                 d["HasGainedBlockThisTurn"] = gained ? 1 : 0;
+            // Yah gives energy for the first arrow dislodged each turn and
+            // keeps whether it did in private data (GH #2177).
+            if (Referee.Keyed && pw.GetType().Name == "YahPower"
+                && typeof(PowerModel)
+                    .GetField("_internalData", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                    ?.GetValue(pw) is object yah
+                && yah.GetType().GetField("triggeredThisTurn")?.GetValue(yah) is bool triggered)
+                d["TriggeredThisTurn"] = triggered ? 1 : 0;
+            // Void Form's cards played this turn and Hellraiser's auto-plays
+            // this turn, in private data too (GH #2176).
+            if (PowerSource.TurnCount(pw) is { } count) d[count.Name] = count.Value;
             // Surrounded's Facing (Right 0, Left 1) is a public getter, not a
             // DynamicVar: which crab arm is behind a player. Ours can be read
             // off the arms' intents; a teammate's cannot (GH #989).
@@ -4958,7 +5091,7 @@ public class RunSimulator
         try
         {
             foreach (var dv in c.DynamicVars.Values)
-                stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue;
+                stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue);
         }
         catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
 
@@ -5055,13 +5188,19 @@ public class RunSimulator
         if (c.Enchantment != null)
         {
             cardInfo["enchantment"] = _loc.Bilingual("enchantments", c.Enchantment.Id.Entry + ".title");
+            if (Referee.Keyed) cardInfo["enchantment_id"] = c.Enchantment.Id.Entry;
             try { if (c.Enchantment.Amount != 0) cardInfo["enchantment_amount"] = c.Enchantment.Amount; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
         }
         if (c.Affliction != null)
         {
             cardInfo["affliction"] = _loc.Bilingual("afflictions", c.Affliction.Id.Entry + ".title");
+            if (Referee.Keyed) cardInfo["affliction_id"] = c.Affliction.Id.Entry;
             try { if (c.Affliction.Amount != 0) cardInfo["affliction_amount"] = c.Affliction.Amount; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
         }
+        // The upgrade levels Dampen took and gives back when it leaves (GH #2185).
+        if (PowerSource.Dampened(c) is { } dampened) cardInfo["dampened"] = dampened;
+        // Whether this card was played this turn, and as its last Attack (GH #2176).
+        try { SeatHistory.AddCardMarks(cardInfo, c); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
         return cardInfo;
     }
 
@@ -5115,7 +5254,7 @@ public class RunSimulator
                 var intents = SerializeIntents(e, playerCreatures);
 
                 // Enemy powers
-                var ePowers = e.Powers?.Select(pw => new Dictionary<string, object?>
+                var ePowers = e.Powers?.Select(pw => PowerSource.Shown(new Dictionary<string, object?>
                 {
                     ["name"] = _loc.Text(pw.Title),
                     // Canonical power id (PowerModel.Id.Entry, e.g. "MANGLE_POWER"),
@@ -5142,7 +5281,7 @@ public class RunSimulator
                     // mirror, while the SpireMentor twin (SerializePower)
                     // already emitted vars for all creatures.
                     ["vars"] = PowerVars(pw),
-                }).ToList();
+                }, pw)).ToList();
 
                 var enemyDict = new Dictionary<string, object?>
                 {
@@ -5180,6 +5319,11 @@ public class RunSimulator
                     .Select(c => new Dictionary<string, object?> { ["id"] = c!.Id.Entry, ["upgraded"] = c.IsUpgraded })
                     .ToList();
                 if (stolen.Count > 0) enemyDict["stolen_cards"] = stolen;
+#if GAME_V0113
+                // The player's arrows stuck in it, by slot (GH #2177). In the
+                // keyed payload only, like every field the view added.
+                if (Referee.Keyed && FoolView.Stuck(e, player) is { } stuck) enemyDict["arrows"] = stuck;
+#endif
                 return enemyDict;
             }).ToList() ?? new();
 
@@ -5269,7 +5413,7 @@ public class RunSimulator
         catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
 
         // Player powers/buffs
-        var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
+        var playerPowers = player.Creature?.Powers?.Select(pw => PowerSource.Shown(new Dictionary<string, object?>
         {
             ["name"] = _loc.Text(pw.Title),
             // Canonical power id; see the enemy-power note above (lets the hint
@@ -5281,7 +5425,7 @@ public class RunSimulator
             // (and scaling) value for Counter powers; Amount is the stack count.
             ["display_amount"] = pw.DisplayAmount,
             ["vars"] = PowerVars(pw),
-        }).ToList();
+        }, pw)).ToList();
 
         // Serialize draw/discard/exhaust piles. Cards in piles use the same
         // shape as hand cards but without can_play/target_type (not applicable).
@@ -5440,6 +5584,10 @@ public class RunSimulator
             {
                 result["osty"] = new Dictionary<string, object?> { ["alive"] = false };
             }
+#if GAME_V0113
+            // The Fool's arrow slots; any character gets one with a Shoot card (GH #2177).
+            if (Referee.Keyed && FoolView.Slots(pcs) is { } arrowSlots) result["arrows"] = arrowSlots;
+#endif
         }
         catch (Exception ex)
         {
@@ -5726,7 +5874,7 @@ public class RunSimulator
         var cards = _pendingCardReward.Cards.Select((c, i) =>
         {
             var stats = new Dictionary<string, object?>();
-            try { foreach (var dv in c.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+            try { foreach (var dv in c.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
             var info = new Dictionary<string, object?>
             {
                 ["index"] = i,
@@ -5920,7 +6068,7 @@ public class RunSimulator
                     {
                         optVars = new Dictionary<string, object?>();
                         foreach (var dv in localEvent.DynamicVars.Values)
-                            optVars[dv.Name] = (int)dv.BaseValue;
+                            optVars[dv.Name] = TextVars.Shown(dv.BaseValue);
                     }
                 }
                 catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
@@ -5949,7 +6097,7 @@ public class RunSimulator
                     {
                         optVars ??= new Dictionary<string, object?>();
                         foreach (var dv in optRelic.DynamicVars.Values)
-                            optVars[dv.Name] = (int)dv.BaseValue;
+                            optVars[dv.Name] = TextVars.Shown(dv.BaseValue);
                     }
                     catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 }
@@ -5974,6 +6122,12 @@ public class RunSimulator
                 // in the pool that can realistically throw — and non-damage lethality
                 // is precisely what the parse cannot see, so failing open here would
                 // undo the whole point.
+                // The models this option points at: its relic and whatever its
+                // hover tips show. A title in the text is matched to these first.
+                var carried = new List<AbstractModel?> { opt.Relic };
+                try { carried.AddRange((opt.HoverTips ?? Enumerable.Empty<MegaCrit.Sts2.Core.HoverTips.IHoverTip>()).Select(t => t.CanonicalModel)); }
+                catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+
                 bool? willKill = null;
                 if (opt.WillKillPlayer == null || localEvent.Owner == null)
                 {
@@ -6004,6 +6158,9 @@ public class RunSimulator
                     ["is_locked"] = opt.IsLocked,
                     ["will_kill_player"] = willKill,
                     ["vars"] = optVars?.Count > 0 ? optVars : null,
+                    // The same values as data, per text (view contract part 1).
+                    ["title_vars"] = TextVars.Structured(opt.Title, carried),
+                    ["description_vars"] = TextVars.Structured(opt.Description, carried),
                 };
             }).ToList();
 
@@ -6031,7 +6188,7 @@ public class RunSimulator
             ["description"] = eventDesc,
             ["options"] = options,
             ["player"] = PlayerSummary(_runState!.Players[0]),
-        };
+        }.Keyed("event_id", eventEntry);
     }
 
     private Dictionary<string, object?> RestSiteState(RestSiteRoom restRoom)
@@ -6098,7 +6255,7 @@ public class RunSimulator
             ["potions"] = new List<object?>(),
             ["card_removal_cost"] = null,
             ["player"] = PlayerSummary(player),
-        };
+        }.Keyed("event_id", "FAKE_MERCHANT");
     }
 
     private Dictionary<string, object?> ShopState(MerchantRoom merchantRoom, Player player)
@@ -6128,7 +6285,7 @@ public class RunSimulator
                         // pipelines, so changing it there is a separate decision.
                         var mutable = Referee.Keyed && card.IsMutable ? card : card.ToMutable();
                         foreach (var dv in mutable.DynamicVars.Values)
-                            stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue;
+                            stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue);
                     }
                 }
                 catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
@@ -6287,6 +6444,7 @@ public class RunSimulator
             case CardReward cardReward:
                 Log("take_reward: opening a card reward");
                 _pendingCardReward = cardReward;
+                _openCardRewardEntry = entry;
                 break;
             case CardRemovalReward removal:
                 Log("take_reward: opening a card removal");
@@ -6352,8 +6510,15 @@ public class RunSimulator
             if (command == "take")
             {
                 Log($"take_reward (event screen): {entry.Reward!.GetType().Name}");
-                await sync.SelectLocalReward(entry.Reward!);
+                bool completed = await sync.SelectLocalReward(entry.Reward!);
                 NotePotionRewardOutcome(entry.Reward!);
+                // GH #2089: a card reward skipped on its own screen stays on
+                // this one (OnSelect returned false), under its first index.
+                if (!completed && entry.Reward is CardReward)
+                {
+                    int at = entries.FindIndex(e => e.Index > entry.Index);
+                    entries.Insert(at < 0 ? entries.Count : at, entry);
+                }
             }
             else Log($"skip_reward (event screen): {entry.Reward?.GetType().Name}");
         }
@@ -7029,7 +7194,7 @@ public class RunSimulator
             clone.FinalizeUpgradeInternal();
 
             var stats = new Dictionary<string, object?>();
-            try { foreach (var dv in clone.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+            try { foreach (var dv in clone.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
 
             // Compare keywords before/after upgrade
             var oldKws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToHashSet() ?? new();
@@ -7155,7 +7320,7 @@ public class RunSimulator
             ["relics"] = player.Relics?.Select(r =>
             {
                 var vars = new Dictionary<string, object?>();
-                try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+                try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 return new Dictionary<string, object?>
                 {
                     // Entry id alongside the display name: the parity harness
@@ -7205,7 +7370,7 @@ public class RunSimulator
             {
                 if (p == null) return null;
                 var pvars = new Dictionary<string, object?>();
-                try { foreach (var dv in p.DynamicVars.Values) pvars[dv.Name] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+                try { foreach (var dv in p.DynamicVars.Values) pvars[dv.Name] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 return new Dictionary<string, object?>
                 {
                     // `index` is the potion's place among the FILLED slots,
@@ -7236,7 +7401,7 @@ public class RunSimulator
             ["deck"] = player.Deck?.Cards?.Where(c => c != null).Select(c =>
             {
                 var dstats = new Dictionary<string, object?>();
-                try { foreach (var dv in c.DynamicVars.Values) dstats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
+                try { foreach (var dv in c.DynamicVars.Values) dstats[dv.Name.ToLowerInvariant()] = TextVars.Shown(dv.BaseValue); } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 var dkws = c.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
                 var info = new Dictionary<string, object?>
                 {
@@ -7256,11 +7421,12 @@ public class RunSimulator
                 if (c.Enchantment != null)
                 {
                     info["enchantment"] = _loc.Bilingual("enchantments", c.Enchantment.Id.Entry + ".title");
+                    if (Referee.Keyed) info["enchantment_id"] = c.Enchantment.Id.Entry;
                     try { if (c.Enchantment.Amount != 0) info["enchantment_amount"] = c.Enchantment.Amount; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
                 }
                 return info;
             }).ToList(),
-        };
+        }.Keyed("character", player.Character?.Id.Entry ?? "IRONCLAD");
     }
 
     /// <summary>
@@ -7271,6 +7437,7 @@ public class RunSimulator
     {
         if (c.Enchantment == null) return;
         info["enchantment"] = _loc.Bilingual("enchantments", c.Enchantment.Id.Entry + ".title");
+        if (Referee.Keyed) info["enchantment_id"] = c.Enchantment.Id.Entry;
         try { if (c.Enchantment.Amount != 0) info["enchantment_amount"] = c.Enchantment.Amount; } catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
     }
 
@@ -7289,7 +7456,10 @@ public class RunSimulator
             // feature.
             ["total_floor"] = _runState.TotalFloor,
             ["room_type"] = _runState.CurrentRoom?.RoomType.ToString(),
-        };
+        }.Keyed("act_id", _runState.Act?.Id.Entry ?? "OVERGROWTH")
+            // The run's ascension changes monsters' moves, HP and the player's
+            // potion slots: a state cannot be rebuilt from a view without it.
+            .Keyed("ascension", _runState.AscensionLevel);
 
 #if GAME_V0113
         // GH #1346: a Dread run names its mode, its ascension (always 10) and
@@ -7390,6 +7560,18 @@ public class RunSimulator
             SaveManager.Instance.PrefsSave.FastMode = MegaCrit.Sts2.Core.Settings.FastModeType.Instant;
         }
         catch (Exception ex) { Console.Error.WriteLine($"[WARN] InitPrefsDataForTest: {ex.Message}"); }
+
+        // Diagnostic: STS2_GAME_LOG_LEVEL=Debug or VeryDebug prints the game's own debug
+        // log (the action queue, the end-of-turn wait) on stderr. Off by default.
+        var gameLogLevel = Environment.GetEnvironmentVariable("STS2_GAME_LOG_LEVEL");
+        if (!string.IsNullOrEmpty(gameLogLevel)
+            && Enum.TryParse<MegaCrit.Sts2.Core.Logging.LogLevel>(gameLogLevel, true, out var lvl))
+        {
+            MegaCrit.Sts2.Core.Logging.Logger.GlobalLogLevel = lvl;
+            foreach (var key in MegaCrit.Sts2.Core.Logging.Logger.logLevelTypeMap.Keys.ToList())
+                MegaCrit.Sts2.Core.Logging.Logger.logLevelTypeMap[key] = lvl;
+            Console.Error.WriteLine($"[SIM] game log level -> {lvl}");
+        }
 
         // Install the Task.Yield patch but keep SuppressYield=false by default.
         // SuppressYield is toggled to true only during EndTurn to prevent boss fight deadlocks.
@@ -8914,7 +9096,12 @@ public class RunSimulator
                 var rows = new List<object?>();
                 for (int skip = 0; skip <= CrystalSphereDrawsAhead && pool.Count >= 3; skip++)
                 {
+#if GAME_V0111
                     var rng = new Rng(game.Rng.ToSerializable());
+#else
+                    // v0.107.1: an Rng is its seed and how many draws it made.
+                    var rng = new Rng(game.Rng.Seed, game.Rng.Counter);
+#endif
                     for (int i = 0; i < skip; i++) rng.NextInt(2);
                     var taken = new List<CardModel>();
                     for (int i = 0; i < 3; i++)
@@ -9528,6 +9715,15 @@ public class RunSimulator
         /// </summary>
         public static bool? Cancelable;
         /// <summary>
+        /// `CardSelectorPrefs.RequireManualConfirmation` (GH #2086). The game
+        /// returns a lone candidate itself only when this is false
+        /// (CardSelectCmd.cs:776); with it set, the one card still goes to the
+        /// screen for the player to confirm (a CardRemovalReward via
+        /// RewardSynchronizer.DoUnsyncedCardRemoval). The selector's own
+        /// lone-option shortcut must honour it the same way.
+        /// </summary>
+        public static bool RequireManualConfirmation;
+        /// <summary>
         /// The entry point's `PlayerChoiceContext` + chooser. Without a
         /// Selector the game brackets every context-taking selection with
         /// `SignalPlayerChoiceBegun` / `SignalPlayerChoiceEnded`
@@ -9541,6 +9737,18 @@ public class RunSimulator
         public static PlayerChoiceContext? ChoiceContext;
         public static Player? ChoicePlayer;
         public static PlayerChoiceOptions ChoiceOptions;
+        /// <summary>
+        /// Rebuilds a hand selection's options from the live hand (GH #2098).
+        /// Without a Selector the game builds them AFTER
+        /// `SignalPlayerChoiceBegun` (v0.111.0 CardSelectCmd.cs:833-839
+        /// FromHand, :925-930 FromHandForUpgrade); with one it builds them
+        /// before and skips the signal. A turn-start pick pauses setup at that
+        /// signal and `StartTurn` runs `AfterSideTurnStart` meanwhile, so the
+        /// cards Big Hat and Crossbow add there are on Gambling Chip's (and
+        /// Toasty Mittens') screen in the game. Null for every other entry
+        /// point, whose options the caller passes in.
+        /// </summary>
+        public static Func<List<CardModel>>? LiveHandOptions;
 
         public static (string? source, string? promptKey, string? sourceModel, bool? cancelable)
             Consume()
@@ -9564,10 +9772,39 @@ public class RunSimulator
             return v;
         }
 
+        public static Func<List<CardModel>>? ConsumeLiveHandOptions()
+        {
+            var v = LiveHandOptions;
+            LiveHandOptions = null;
+            return v;
+        }
+
+        // The list each hand entry point builds once its signal returns:
+        // FromHand's `Where(filter ?? all)` (FromHandForDiscard passes its
+        // filter through), FromHandForUpgrade's `IsUpgradable`.
+        private static Func<List<CardModel>>? HandOptionsBuilder(
+            object?[]? args, string entryPoint, Player? player)
+        {
+            if (player == null) return null;
+            var hand = MegaCrit.Sts2.Core.Entities.Cards.PileType.Hand;
+            switch (entryPoint)
+            {
+                case "FromHand":
+                case "FromHandForDiscard":
+                    Func<CardModel, bool>? filter = args?.OfType<Func<CardModel, bool>>().FirstOrDefault();
+                    return () => hand.GetPile(player).Cards.Where(c => filter == null || filter(c)).ToList();
+                case "FromHandForUpgrade":
+                    return () => hand.GetPile(player).Cards.Where(c => c.IsUpgradable).ToList();
+                default:
+                    return null;
+            }
+        }
+
         private static void CaptureChoice(object?[]? args, System.Reflection.MethodBase m)
         {
             ChoiceContext = args?.OfType<PlayerChoiceContext>().FirstOrDefault();
             ChoicePlayer = args?.OfType<Player>().FirstOrDefault();
+            LiveHandOptions = HandOptionsBuilder(args, m.Name, ChoicePlayer);
             // The hand selections signal CancelPlayCardActions: FromHand (and
             // FromHandForDiscard through it) at CardSelectCmd.cs:837,
             // FromHandForUpgrade at :928. Every other entry point None.
@@ -9615,6 +9852,7 @@ public class RunSimulator
                 PromptKey = prefs.Prompt.LocEntryKey;
                 SourceModel = ModelEntryFrom(__args);
                 Cancelable = prefs.Cancelable;
+                RequireManualConfirmation = prefs.RequireManualConfirmation;
                 EnchantAmount = __originalMethod.Name == "FromDeckForEnchantment"
                     ? __args?.OfType<int>().Cast<int?>().FirstOrDefault()
                     : null;
@@ -9638,6 +9876,7 @@ public class RunSimulator
                 Cancelable = __originalMethod.Name == "FromChooseACardScreen"
                     ? (__args?.OfType<bool>().Cast<bool?>().FirstOrDefault() ?? false)
                     : false;
+                RequireManualConfirmation = false;
                 CaptureChoice(__args, __originalMethod);
             }
             catch (Exception hostFault) { HostFaults.Swallowed(hostFault); }
@@ -9687,7 +9926,10 @@ public class RunSimulator
                 HeadlessCardSelectContext.Consume();
             PendingEnchantAmount = HeadlessCardSelectContext.EnchantAmount;
             HeadlessCardSelectContext.EnchantAmount = null;
+            bool requireManualConfirmation = HeadlessCardSelectContext.RequireManualConfirmation;
+            HeadlessCardSelectContext.RequireManualConfirmation = false;
             var (choiceCtx, choicePlayer, choiceOpts) = HeadlessCardSelectContext.ConsumeChoice();
+            var liveHandOptions = HeadlessCardSelectContext.ConsumeLiveHandOptions();
             var optList = options.ToList();
             // Pile tracer (STS2_TRACE_PILES): emit the option list IN PRESENTATION
             // ORDER — for a Draw-pile select `CardSelectCmd.FromCombatPile` has
@@ -9712,25 +9954,41 @@ public class RunSimulator
             if (ctxSource == "FromChooseACardScreen" && ctxCancelable == false && minSelect < 1 && maxSelect >= 1)
                 minSelect = 1;
 
-            // If only one option and minSelect requires it, auto-select
-            if (optList.Count == 1 && minSelect >= 1)
+            // If only one option and minSelect requires it, auto-select, unless
+            // the game asks for manual confirmation: it then shows the lone
+            // card on its screen (CardSelectCmd.cs:776), so wait for the pick
+            // like any other select (GH #2086).
+            if (optList.Count == 1 && minSelect >= 1 && !requireManualConfirmation)
                 return Task.FromResult<IEnumerable<CardModel>>(optList);
 
-            if (choiceCtx != null && choicePlayer != null)
-                return SignalledSelection(choiceCtx, choicePlayer, choiceOpts, optList, minSelect, maxSelect,
-                    ctxPromptKey, ctxSource, ctxSourceModel, ctxCancelable);
-            return OpenPending(optList, minSelect, maxSelect, ctxPromptKey, ctxSource, ctxSourceModel, ctxCancelable);
+            Task<IEnumerable<CardModel>> pick = choiceCtx != null && choicePlayer != null
+                ? SignalledSelection(choiceCtx, choicePlayer, choiceOpts, optList, liveHandOptions,
+                    minSelect, maxSelect, requireManualConfirmation,
+                    ctxPromptKey, ctxSource, ctxSourceModel, ctxCancelable)
+                : OpenPending(optList, minSelect, maxSelect, ctxPromptKey, ctxSource, ctxSourceModel, ctxCancelable);
+            // GH #2211: a hosted mod is asked for advice on the open pick, as
+            // the game's screen asks it, and learns the answer as the game
+            // tells it.
+            if (!ModInHost.Hosting) return pick;
+            ModInHost.PickOpened(optList, minSelect, maxSelect, ctxSource);
+            return ModInHost.AnnounceChoice(pick, optList, ctxSource);
         }
 
         // The real game's bracket around a context-taking selection
         // (CardSelectCmd.cs:398-402, :436-439). The selection opens only once
         // `SignalPlayerChoiceBegun` returns, i.e. once the paused hook action
         // starts executing, exactly when the game would show its screen.
+        //
+        // A hand selection then takes its options from the hand as it is
+        // now, as the game builds them after the signal (GH #2098), and
+        // applies the game's own shortcuts to that list: nothing to pick, or
+        // no more cards than it must take (CardSelectCmd.cs:840-847).
         private async Task<IEnumerable<CardModel>> SignalledSelection(
             PlayerChoiceContext ctx,
             Player player,
             PlayerChoiceOptions opts,
-            List<CardModel> optList, int minSelect, int maxSelect,
+            List<CardModel> optList, Func<List<CardModel>>? liveHandOptions,
+            int minSelect, int maxSelect, bool requireManualConfirmation,
             string? promptKey, string? source, string? sourceModel, bool? cancelable)
         {
 #if GAME_V0111
@@ -9738,7 +9996,12 @@ public class RunSimulator
 #else
             await ctx.SignalPlayerChoiceBegun(opts);
 #endif
-            var result = await OpenPending(optList, minSelect, maxSelect, promptKey, source, sourceModel, cancelable);
+            if (liveHandOptions != null)
+                optList = liveHandOptions();
+            IEnumerable<CardModel> result =
+                optList.Count == 0 || (!requireManualConfirmation && optList.Count <= minSelect)
+                    ? optList
+                    : await OpenPending(optList, minSelect, maxSelect, promptKey, source, sourceModel, cancelable);
             await ctx.SignalPlayerChoiceEnded();
             return result;
         }
@@ -11022,6 +11285,44 @@ public class RunSimulator
         }
     }
 
+
+    /// <summary>Set a card's [SavedProperty] values by name (set_player's deck
+    /// objects). Returns an error, or null: an unknown name, a property that is
+    /// not saved, or a value the type cannot take fails instead of being
+    /// dropped.</summary>
+    private static string? SetSavedCardProps(CardModel card, System.Text.Json.JsonElement props)
+    {
+        if (props.ValueKind != System.Text.Json.JsonValueKind.Object)
+            return "props must be an object";
+        foreach (var kv in props.EnumerateObject())
+        {
+            var pi = card.GetType().GetProperty(kv.Name, BindingFlags.Public | BindingFlags.Instance);
+            if (pi == null || pi.GetCustomAttribute<MegaCrit.Sts2.Core.Saves.Runs.SavedPropertyAttribute>() == null)
+                return $"{card.GetType().Name} has no saved property {kv.Name}";
+            object value;
+            try
+            {
+                var t = pi.PropertyType;
+                if (t.IsEnum)
+                {
+                    var str = kv.Value.GetString() ?? "";
+                    if (!Enum.TryParse(t, str, ignoreCase: true, out var ev) || !Enum.IsDefined(t, ev!))
+                        return $"bad {kv.Name} '{str}'";
+                    value = ev!;
+                }
+                else if (t == typeof(int)) value = kv.Value.GetInt32();
+                else if (t == typeof(bool)) value = kv.Value.GetBoolean();
+                else return $"{kv.Name}: unsupported type {t.Name}";
+            }
+            catch (Exception e) when (e is InvalidOperationException || e is FormatException)
+            {
+                return $"bad {kv.Name}: {e.Message}";
+            }
+            pi.SetValue(card, value);
+        }
+        return null;
+    }
+
     private static Dictionary<string, object?> Error(string message) =>
         new() { ["type"] = "error", ["message"] = message };
 
@@ -11075,6 +11376,8 @@ public class RunSimulator
                     ["visited"] = isVisited,
                     ["current"] = isCurrent,
                 });
+                // The map's quest icon (Fur Coat's marked fights): only on a node that has one.
+                if (point.Quests.Count > 0) rowNodes[^1]["quests"] = point.Quests.Select(q => q.Id.Entry).ToList();
             }
             if (rowNodes.Count > 0)
                 rows.Add(rowNodes);

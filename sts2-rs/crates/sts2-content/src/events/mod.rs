@@ -206,25 +206,29 @@ pub fn legends_were_true_allowed(state: &RunState) -> bool {
 // family — e.g. Ironclad RP7: Rust offered act-2-gated ThisOrThat at the
 // act-1 cursor slot C# skipped through to WoodCarvings).
 
-/// `WoodCarvings`: any Basic-rarity deck card (C# `c.Rarity == Basic &&
-/// c.IsRemovable`; `IsRemovable` ≈ true for POD deck cards). Rarity via
-/// the registered rank fn (C# discriminant `Basic == 1`); unregistered
-/// (raw-core tests) ⇒ allowed.
+/// `WoodCarvings`: any Basic-rarity, removable deck card (C# `c.Rarity ==
+/// Basic && c.IsRemovable`, WoodCarvings.cs:36-38; `IsRemovable` is "not
+/// Eternal", which a TezcatarasEmber'd Strike is, GH #2073). Rarity via the
+/// registered rank fn (C# discriminant `Basic == 1`); unregistered (raw-core
+/// tests) ⇒ allowed.
 #[must_use]
 pub fn deck_has_basic_card(state: &RunState) -> bool {
+    let removable = sts2_core::lookup_card_removable();
     match sts2_core::lookup_card_rarity_rank() {
         Some(f) => state
             .master_deck
             .iter()
-            .any(|c| f(c.card_id, state.game_version) == 1),
+            .any(|c| f(c.card_id, state.game_version) == 1 && removable.is_none_or(|r| r(c))),
         None => true,
     }
 }
 
 /// Generic enchant-pool gate (`FieldOfManSizedHoles`): any deck card the C#
 /// base `EnchantmentModel.CanEnchant` accepts — not Status/Curse-typed, no
-/// existing enchantment, concrete cost (`cost >= 0` folds Unplayable and
-/// X-cost). PerfectFit has no override. `GraveOfTheForgotten` and
+/// existing enchantment, not Unplayable. An X-cost card passes: the base has
+/// no cost test (EnchantmentModel.cs:273-294) and only `Slither.CanEnchant`
+/// rejects X, the rule `RunManager::enchant_eligible_deck_indices` applies to
+/// the pick itself. PerfectFit has no override. `GraveOfTheForgotten` and
 /// `SpiralingWhirlpool` have their own gates
 /// ([`grave_of_the_forgotten_allowed`], Spiral's Basic Strike/Defend).
 #[must_use]
@@ -234,7 +238,7 @@ pub fn any_enchantable_deck_card(state: &RunState) -> bool {
         !matches!(c.card_type, CardType::Status | CardType::Curse)
             && !c.is_quest()
             && c.enchantments.is_empty()
-            && c.base_cost() >= 0
+            && (c.base_cost() >= 0 || c.is_x_cost())
     })
 }
 
@@ -351,12 +355,16 @@ pub fn event_pick_total_floor(state: &RunState) -> i32 {
     state.total_floor
 }
 
-/// `SlipperyBridge`: C# `TotalFloor > 6 && deck.Any(IsRemovable)` (the
-/// deck is never empty of removable cards in practice). Same pick-time floor
-/// as [`punch_off_allowed`].
+/// `SlipperyBridge`: C# `TotalFloor > 6 && deck.Any(IsRemovable)`
+/// (SlipperyBridge.cs:82-89; `IsRemovable` is "not Eternal"). Same pick-time
+/// floor as [`punch_off_allowed`].
 #[must_use]
 pub fn slippery_bridge_allowed(state: &RunState) -> bool {
-    event_pick_total_floor(state) > 6 && !state.master_deck.is_empty()
+    event_pick_total_floor(state) > 6
+        && state
+            .master_deck
+            .iter()
+            .any(crate::cards::spec_index::card_is_removable_instance)
 }
 
 /// `EndlessConveyor`: C# `Gold >= 120`.
@@ -374,10 +382,17 @@ pub fn luminous_choir_allowed(state: &RunState) -> bool {
 }
 
 /// `MorphicGrove`: C# `Gold >= 100 && deck.Count(IsTransformable) >= 2`
-/// (every POD deck card counts as transformable).
+/// (MorphicGrove.cs:26). In the deck `IsTransformable` is `IsRemovable`, "not
+/// Eternal" (CardModel.cs:738-751).
 #[must_use]
 pub fn morphic_grove_allowed(state: &RunState) -> bool {
-    state.gold >= 100 && state.master_deck.len() >= 2
+    state.gold >= 100
+        && state
+            .master_deck
+            .iter()
+            .filter(|c| crate::cards::spec_index::card_is_removable_instance(c))
+            .count()
+            >= 2
 }
 
 /// `FakeMerchant`: C# act 2+ (`CurrentActIndex < 1 → false`), single
@@ -784,6 +799,31 @@ mod tests {
         assert!(deck_has_basic_card(&rs)); // kills `->bool false`
     }
 
+    /// GH #2073: WoodCarvings also needs the Basic card to be removable
+    /// (WoodCarvings.cs:36-38 `c.IsRemovable`, every build): a
+    /// TezcatarasEmber'd Strike is Eternal (`TezcatarasEmber.cs:18`) and does
+    /// not count.
+    #[test]
+    fn deck_has_basic_card_ignores_eternal_embered_strikes() {
+        use sts2_core::cards::EnchantmentId;
+        crate::cards::dispatch::install_default_registry();
+        let mut strike = deck_card(
+            CardId::StrikeIronclad,
+            CardType::Attack,
+            sts2_core::cards::CardTags::one(CardTag::Strike),
+        );
+        strike.set_enchantment(EnchantmentId::TezcatarasEmber, 1);
+        let mut rs = RunState::new();
+        rs.master_deck = vec![strike, strike];
+        assert!(!deck_has_basic_card(&rs));
+        rs.master_deck.push(deck_card(
+            CardId::StrikeIronclad,
+            CardType::Attack,
+            sts2_core::cards::CardTags::one(CardTag::Strike),
+        ));
+        assert!(deck_has_basic_card(&rs));
+    }
+
     #[test]
     fn deck_has_basic_card_unregistered_is_allowed() {
         // No `install_default_registry()` in this process → `None` branch.
@@ -834,16 +874,18 @@ mod tests {
         rs.master_deck.push(enchanted);
         assert!(!any_enchantable_deck_card(&rs));
 
-        // Negative cost (Unplayable/X) is rejected (kills second `&&`→`||`, `>=`→`<`).
+        // An X-cost card (`-1` on a playable type) IS enchantable: the base
+        // `CanEnchant` has no cost test (EnchantmentModel.cs:273-294), only
+        // `Slither.CanEnchant` rejects X.
         rs.master_deck.clear();
-        let mut unplayable = deck_card(
-            CardId::StrikeIronclad,
+        let mut x_cost = deck_card(
+            CardId::Whirlwind,
             CardType::Attack,
             sts2_core::cards::CardTags::NONE,
         );
-        unplayable.cost = sts2_core::CardEnergyCost::new(-1);
-        rs.master_deck.push(unplayable);
-        assert!(!any_enchantable_deck_card(&rs));
+        x_cost.cost = sts2_core::CardEnergyCost::new(-1);
+        rs.master_deck.push(x_cost);
+        assert!(any_enchantable_deck_card(&rs));
 
         // cost == 0 is the boundary case and IS enchantable.
         rs.master_deck.clear();
@@ -1098,6 +1140,51 @@ mod tests {
         assert!(!luminous_choir_allowed(&rs));
         rs.gold = 149;
         assert!(luminous_choir_allowed(&rs)); // boundary (kills `>=`→`<`)
+    }
+
+    /// An Eternal card (a Tezcatara's Ember'd Strike, `TezcatarasEmber.cs:18`).
+    fn eternal_strike() -> Card {
+        let mut strike = deck_card(
+            CardId::StrikeIronclad,
+            CardType::Attack,
+            sts2_core::cards::CardTags::one(CardTag::Strike),
+        );
+        strike.set_enchantment(sts2_core::cards::EnchantmentId::TezcatarasEmber, 1);
+        strike
+    }
+
+    /// MorphicGrove.cs:26 counts `c.IsTransformable`, which in the deck is
+    /// "not Eternal" (CardModel.cs:738-751): Group transforms two cards, and
+    /// an Eternal one cannot be picked.
+    #[test]
+    fn morphic_grove_needs_two_transformable_cards() {
+        let mut rs = RunState::new();
+        rs.gold = 100;
+        let plain = deck_card(
+            CardId::DefendIronclad,
+            CardType::Skill,
+            sts2_core::cards::CardTags::NONE,
+        );
+        rs.master_deck = vec![eternal_strike(), eternal_strike(), plain];
+        assert!(!morphic_grove_allowed(&rs), "one transformable card");
+        rs.master_deck.push(plain);
+        assert!(morphic_grove_allowed(&rs));
+    }
+
+    /// SlipperyBridge.cs:86 needs `Deck.Any(c => c.IsRemovable)`: Overcome
+    /// removes a card, and an all-Eternal deck has none to lose.
+    #[test]
+    fn slippery_bridge_needs_a_removable_card() {
+        let mut rs = RunState::new();
+        rs.total_floor = 7;
+        rs.master_deck = vec![eternal_strike()];
+        assert!(!slippery_bridge_allowed(&rs), "only an Eternal card");
+        rs.master_deck.push(deck_card(
+            CardId::DefendIronclad,
+            CardType::Skill,
+            sts2_core::cards::CardTags::NONE,
+        ));
+        assert!(slippery_bridge_allowed(&rs));
     }
 
     #[test]

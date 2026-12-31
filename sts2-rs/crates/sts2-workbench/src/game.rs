@@ -317,9 +317,11 @@ impl Game {
     /// [`crate::e2e::CHARACTERS`]), v0.111.0, Neow start, the
     /// agent-decision flags, interactive potion swap ON and a ROLLED Act 1 —
     /// unlike [`Self::start_faithful`], which pins swap off.
-    /// The game build is forced to the student's (v0.111.0; v0.113.0 for
-    /// the Fool's net) whatever [`Self::game_version`] says (the caller's
-    /// session must be built in it).
+    /// The game build is forced to the student's (v0.111.0; v0.115.0 for
+    /// the Fool's net, v0.114.0 for Ironclad's Dread one) whatever
+    /// [`Self::game_version`] says (the caller's session must be built in
+    /// it). The run is in [`Self::game_mode`]: a Dread run for Ironclad's
+    /// Dread student, at ascension 10.
     #[cfg(feature = "e2e")]
     pub fn start_e2e(
         &mut self,
@@ -344,16 +346,24 @@ impl Game {
             Ok(c) => c,
             Err(e) => return err(e),
         };
-        // The student's build: v0.113.0 for the Fool's net (its run and its
-        // tables), else v0.111.0.
-        let _tables = sts2_e2e::build::Scope::enter(crate::e2e::build_for(who));
+        let mode = self.game_mode;
+        if let Err(e) = crate::e2e::check_mode(who, mode) {
+            return err(e);
+        }
+        let ascension = mode.forced_ascension().unwrap_or(ascension);
+        // The student's build: v0.115.0 for the Fool's net, v0.114.0 for
+        // Ironclad's Dread one (its run and its tables), else v0.111.0.
+        let _tables = sts2_e2e::build::Scope::enter(crate::e2e::build_for_run(who, mode));
         let rm = match seed {
             ModeSeed::Int(seed) => {
                 let seed = i64::from(*seed);
                 if !(0..1_i64 << 31).contains(&seed) {
                     return err(format!("e2e seed {seed} outside [0, 2**31)"));
                 }
-                sts2_e2e::env::new_run_for(seed, who, ascension)
+                sts2_e2e::env::new_run_for_mode(seed, who, ascension, mode)
+            }
+            ModeSeed::Game(_) if !mode.is_default() => {
+                return err("a game seed string starts a standard e2e run only");
             }
             ModeSeed::Game(s) => match sts2_e2e::env::new_run_from_game_seed_for(s, who, ascension)
             {
@@ -441,6 +451,8 @@ impl Game {
         for relic in &snapshot.relics {
             graft_add_relic(&mut rm, relic);
         }
+        // The Wuppy's saved HPs (GH #1522): its pickup filled in 60/60.
+        snapshot.graft_wuppy_hp(&mut rm.run_state);
         // 3. Deck, then upgrades.
         for (card_id, _upgraded) in &snapshot.deck {
             graft_add_card(&mut rm, card_id);
@@ -2204,6 +2216,9 @@ pub fn build_run_manager(
     // Present on-obtain card removals / upgrades / transforms as player
     // card_selects, matching C#; grant the chosen Neow relic directly.
     rm.run_state.set_agent_decisions();
+    // A human plays: show the event options that would kill them, as the
+    // game does (the policies still skip them).
+    rm.run_state.offer_lethal_event_options = true;
     rm.run_state.interactive_potion_swap = false;
     // GH #544: which of the two Act-1 models this run walks — set BEFORE
     // `initialize_run_setup`, which pre-generates every act's rooms.
@@ -2271,6 +2286,9 @@ fn build_import_run_manager(
     // No `with_neow_start`: not a fresh run.
     let mut rm = new_string_seed_run(version, cid, seed, ascension);
     rm.run_state.set_agent_decisions();
+    // A human plays: show the event options that would kill them, as the
+    // game does (the policies still skip them).
+    rm.run_state.offer_lethal_event_options = true;
     rm.run_state.interactive_potion_swap = false;
     // The game rolled this Act-1 for the player; `with_rolled_act1` rolls the
     // same, and must run BEFORE `initialize_run_setup` pre-generates rooms.
@@ -2315,7 +2333,10 @@ fn new_string_seed_run(
 /// — a relic already owned is a no-op.
 fn graft_add_relic(rm: &mut RunManager, relic_id: &str) {
     let stripped = relic_id.strip_prefix("RELIC.").unwrap_or(relic_id);
-    let Some(rid) = sts2_content::names::relic_id_from_str(stripped) else {
+    // Every build's names, as the snapshot resolved them (`run_snapshot`):
+    // the v0.107.1 table dropped a later build's relic, v0.113.0's Wuppy
+    // among them (GH #1522; the advisor's graft since GH #1646).
+    let Some(rid) = sts2_content::names::relic_id_from_str_any_build(stripped) else {
         return;
     };
     let rs = &mut rm.run_state;
@@ -2578,6 +2599,9 @@ pub fn build_faithful_run_manager(
         .with_run_seed(u64::from(seed as u32));
     let mut rm = rm.with_neow_start();
     rm.run_state.set_agent_decisions();
+    // A human plays: show the event options that would kill them, as the
+    // game does (the policies still skip them).
+    rm.run_state.offer_lethal_event_options = true;
     rm.run_state.interactive_potion_swap = false;
     let mut rm = match act1 {
         "overgrowth" => rm.with_act1(ActVariant::Overgrowth),
@@ -2884,6 +2908,33 @@ mod tests {
         let imported = parse_pasted_state(&wire.to_string()).expect("parse");
         let err = Game::new().start_imported(&imported.run).unwrap_err();
         assert!(err.0.contains("place the run on the map"), "{}", err.0);
+    }
+
+    /// GH #1522: an imported run's Wuppy has the live run's saved HPs: its
+    /// `CurrentHp` (the relic's counter) and `MaxHp` (the mod's `max_hp`).
+    /// The graft kept only the id, so it came back at `AfterObtained`'s 60/60.
+    #[cfg(workbench_game_data_v0_113_0)]
+    #[test]
+    fn start_imported_keeps_the_wuppys_hp() {
+        let source = build_import_run_manager(
+            GameVersion::V0_113_0,
+            CharacterId::Ironclad,
+            "TESTSEED42",
+            0,
+        );
+        let (map, _col, _row) = map_block_from(&source, false);
+        let mut wire = import_wire(Value::Null, map);
+        wire["run_state"]["relics"] = json!([
+            {"id": "BURNING_BLOOD"},
+            {"id": "WUPPY", "counter": 12, "max_hp": 30},
+        ]);
+        let imported = parse_pasted_state(&wire.to_string()).expect("parse");
+        let mut game = Game::new();
+        game.game_version = GameVersion::V0_113_0;
+        game.start_imported(&imported.run).expect("graft");
+        let rs = &game.native_run().expect("run").run_state;
+        assert_eq!(rs.wuppy_max_hp, 30);
+        assert_eq!(rs.relic_counters.get(&sts2_core::RelicId::Wuppy), Some(&12));
     }
 
     /// GH #1346: the state's `dominion` is the game's `RunState.Dominion`:

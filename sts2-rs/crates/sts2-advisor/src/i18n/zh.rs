@@ -7,6 +7,7 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("End turn", "结束回合"),
     ("end turn", "结束回合"),
     ("skip", "跳过"),
+    ("sacrifice", "献祭"),
     ("Skip", "跳过"),
     ("confirm", "确认"),
     ("select none", "不选"),
@@ -81,6 +82,14 @@ pub(super) const TABLE: &[(&str, &str)] = &[
         "直觉（端到端网络，无搜索）· {dtype} · {p}% · {ms} 毫秒",
     ),
     ("Instinct (e2e net, no search) · one option", "直觉（端到端网络，无搜索）· 只有一个选项"),
+    (
+        "Instinct (e2e net + search) · {dtype} · {p}% · the net's pick held over {n} rollouts · {ms} ms",
+        "直觉（端到端网络 + 搜索）· {dtype} · {p}% · 推演 {n} 局后维持网络的选择 · {ms} 毫秒",
+    ),
+    (
+        "Instinct (e2e net + search) · {dtype} · {p}% · the search took this over the net's {q}% pick ({n} rollouts) · {ms} ms",
+        "直觉（端到端网络 + 搜索）· {dtype} · {p}% · 搜索改选此项，网络原选 {q}%（推演 {n} 局）· {ms} 毫秒",
+    ),
     (
         "Instinct (e2e net, no search) · the chest's one relic",
         "直觉（端到端网络，无搜索）· 宝箱里唯一的遗物",

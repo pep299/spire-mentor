@@ -549,6 +549,13 @@ pub(crate) fn fight_colorless_ids(state: &CombatState) -> SmallVec<[CardId; 72]>
         if state.game_mode.is_blitz() {
             ids.retain(|id| !sts2_core::blitz::card_not_allowed(*id));
         }
+        // C# reads `ColorlessCardPool.GetUnlockedCards`, whose
+        // `FilterThroughEpochs` drops the unrevealed Colorless epochs'
+        // cards (`ColorlessCardPool.cs`), as the co-op pool above does
+        // (GH #2062).
+        if crate::unlocks::any_locked() {
+            ids.retain(|id| !crate::unlocks::is_card_locked(*id));
+        }
         ids
     }
 }
@@ -592,6 +599,23 @@ pub(crate) fn combat_generatable_pool_in(
         character: sts2_core::potions::CharacterId,
         version: sts2_core::GameVersion,
     ) -> Vec<CardSpec> {
+        if character == CharacterId::Fool && crate::cards::v0111::is_v0114(version) {
+            // v0.114.0 changed the Fool pool's membership (Optimism, TwinShot
+            // for RapidShot, a generatable MythicForm), so filter that
+            // build's pool rather than mapping the v0.113.0 one.
+            use crate::cards::types::CardRarity;
+            return crate::cards::fool_pool::pool_specs(version)
+                .filter(|s| {
+                    !matches!(
+                        s.rarity,
+                        CardRarity::Basic | CardRarity::Ancient | CardRarity::Event
+                    ) && card_can_be_generated_in_combat_in(s.id, version)
+                        && crate::cards::v0111::can_be_generated_in_combat(s.id, version)
+                        && !card_is_multiplayer_only(s.id)
+                        && !crate::unlocks::is_card_locked(s.id)
+                })
+                .collect();
+        }
         combat_generatable_pool(character)
             .iter()
             .map(|s| crate::cards::v0111::pool_spec_of(*s, version))
@@ -600,9 +624,10 @@ pub(crate) fn combat_generatable_pool_in(
     }
     if crate::unlocks::any_locked() {
         // Same generation-keyed leak as `locked_filtered_combat_pool`.
-        static CACHE: RwLock<Option<(u64, BTreeMap<u8, &'static [CardSpec]>)>> = RwLock::new(None);
+        type Cache = RwLock<Option<(u64, BTreeMap<(u8, u8), &'static [CardSpec]>)>>;
+        static CACHE: Cache = RwLock::new(None);
         let generation = crate::unlocks::locked_generation();
-        let key = character as u8;
+        let key = (character as u8, version as u8);
         if let Some((gen, map)) = CACHE.read().expect("pool cache poisoned").as_ref() {
             if *gen == generation {
                 if let Some(slice) = map.get(&key) {
@@ -624,21 +649,17 @@ pub(crate) fn combat_generatable_pool_in(
         }
         return leaked;
     }
-    static POOLS: [OnceLock<Vec<CardSpec>>; 6] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
+    // One slot per (build, character): the builds' pools differ.
+    static POOLS: [[OnceLock<Vec<CardSpec>>; 6]; sts2_core::GameVersion::ALL.len()] =
+        [const { [const { OnceLock::new() }; 6] }; sts2_core::GameVersion::ALL.len()];
+    let pools = &POOLS[version as usize];
     let slot = match character {
-        CharacterId::Ironclad => &POOLS[0],
-        CharacterId::Silent => &POOLS[1],
-        CharacterId::Defect => &POOLS[2],
-        CharacterId::Necrobinder => &POOLS[3],
-        CharacterId::Regent => &POOLS[4],
-        CharacterId::Fool => &POOLS[5],
+        CharacterId::Ironclad => &pools[0],
+        CharacterId::Silent => &pools[1],
+        CharacterId::Defect => &pools[2],
+        CharacterId::Necrobinder => &pools[3],
+        CharacterId::Regent => &pools[4],
+        CharacterId::Fool => &pools[5],
     };
     slot.get_or_init(|| build(character, version))
 }
@@ -1230,13 +1251,24 @@ pub(crate) fn card_can_be_generated_in_combat(id: CardId) -> bool {
     )
 }
 
+/// [`card_can_be_generated_in_combat`] in game build `version`: v0.114.0's
+/// `MythicForm.cs` drops its `CanBeGeneratedInCombat => false` override.
+pub(crate) fn card_can_be_generated_in_combat_in(
+    id: CardId,
+    version: sts2_core::GameVersion,
+) -> bool {
+    (id == CardId::MythicFormCard && crate::cards::v0111::is_v0114(version))
+        || card_can_be_generated_in_combat(id)
+}
+
 /// Pick up to `count` **distinct** Attack [`CardId`]s drawn from every
 /// character pool **other than** the owner's, off the
 /// `combat_card_generation` stream. Mirrors C# `Splash.OnPlay`:
 /// [decompiled C# omitted — see the cited path]
 /// `CharacterCardPools` enumerates `ModelDb.AllCharacters` in declared
 /// order — **Ironclad, Silent, Regent, Necrobinder, Defect**
-/// (ModelDb.cs:88-95) — minus the owner's pool; each pool contributes
+/// (ModelDb.cs:88-95), then The Fool from v0.113.0, in solo and co-op
+/// alike — minus the owner's pool; each pool contributes
 /// its cards in `GenerateAllCards` (alphabetical) order, which the
 /// `*_SPECS` slices mirror. Eligibility is C# `FilterForCombat`
 /// (CardFactory.cs:121-124): `Type == Attack`, rarity ∉
@@ -1254,37 +1286,63 @@ pub(crate) fn distinct_cross_character_attack_ids(
     state: &mut CombatState,
     count: usize,
 ) -> SmallVec<[CardId; 4]> {
+    if count == 0 {
+        return SmallVec::new();
+    }
+    let mut pool = cross_character_attack_pool(state);
+    if pool.is_empty() {
+        return SmallVec::new();
+    }
+    state
+        .run_rng
+        .combat_card_generation
+        .shuffle_for(state.game_version, pool.as_mut_slice());
+    pool.into_iter().take(count).collect()
+}
+
+/// Splash's candidate list before the shuffle: the Attacks of every other
+/// character's combat-generatable pool, in `ModelDb.AllCharacters` order
+/// (see [`distinct_cross_character_attack_ids`]).
+pub(crate) fn cross_character_attack_pool(state: &CombatState) -> SmallVec<[CardId; 128]> {
     use crate::cards::spec_index::{DEFECT_SPECS, NECROBINDER_SPECS, REGENT_SPECS, SILENT_SPECS};
     use crate::cards::types::CardRarity;
     use sts2_core::potions::CharacterId;
 
-    if count == 0 {
-        return SmallVec::new();
-    }
-    fn eligible(s: &CardSpec) -> bool {
-        s.card_type == sts2_core::cards::CardType::Attack
+    let version = state.game_version;
+    // From v0.115.0 the type is the build's: it made Fear and Steady
+    // Cadence Skills (`c.Type == CardType.Attack`, Splash.cs:31). Older
+    // builds keep the pools their sweeps were verified on.
+    let eligible = |s: &CardSpec| -> bool {
+        let card_type = if version >= sts2_core::GameVersion::V0_115_0 {
+            crate::cards::v0111::spec_for(*s, version).card_type
+        } else {
+            s.card_type
+        };
+        card_type == sts2_core::cards::CardType::Attack
             && !matches!(
                 s.rarity,
                 CardRarity::Basic | CardRarity::Ancient | CardRarity::Event
             )
-            && card_can_be_generated_in_combat(s.id)
-    }
+            && card_can_be_generated_in_combat_in(s.id, version)
+    };
 
     let own = state.player.character;
     let coop = crate::cards::pool_order::is_multiplayer(state);
     let mut pool: SmallVec<[CardId; 128]> = SmallVec::new();
     if coop {
         // Co-op (GH #991): the other characters' co-op pools, in the same
-        // `ModelDb.AllCharacters` order.
+        // `ModelDb.AllCharacters` order, The Fool last from v0.113.0.
         use crate::cards::pool_order::{coop_combat_pool, Pool};
+        let has_fool = state.game_version >= sts2_core::GameVersion::V0_113_0;
         for ch in [
             CharacterId::Ironclad,
             CharacterId::Silent,
             CharacterId::Regent,
             CharacterId::Necrobinder,
             CharacterId::Defect,
+            CharacterId::Fool,
         ] {
-            if Some(ch) == own {
+            if Some(ch) == own || (ch == CharacterId::Fool && !has_fool) {
                 continue;
             }
             pool.extend(
@@ -1324,21 +1382,20 @@ pub(crate) fn distinct_cross_character_attack_ids(
         && own != Some(CharacterId::Fool)
         && state.game_version >= sts2_core::GameVersion::V0_113_0
     {
-        for f in crate::cards::fool_pool::FOOL_SPECS {
-            let s = f();
+        // v0.114.0 swaps RapidShot for TwinShot in the pool's attacks.
+        for s in crate::cards::fool_pool::pool_specs(state.game_version) {
             if eligible(&s) && !crate::cards::spec_index::is_multiplayer_only(s.id) {
                 pool.push(s.id);
             }
         }
     }
-    if pool.is_empty() {
-        return SmallVec::new();
+    // Each pool comes from `GetUnlockedCards`, so the cards of an unrevealed
+    // epoch never join (Splash.cs:28, `FilterThroughEpochs`); the co-op
+    // pools above are filtered already (GH #2062).
+    if !coop && crate::unlocks::any_locked() {
+        pool.retain(|id| !crate::unlocks::is_card_locked(*id));
     }
-    state
-        .run_rng
-        .combat_card_generation
-        .shuffle_for(state.game_version, pool.as_mut_slice());
-    pool.into_iter().take(count).collect()
+    pool
 }
 
 /// Pick up to `count` **distinct** colorless-modifier [`CardId`]s off

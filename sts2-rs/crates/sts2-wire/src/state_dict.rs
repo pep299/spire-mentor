@@ -438,6 +438,7 @@ pub struct ParsedPlayer {
     pub next_card_play: Option<u32>,
     pub pen_nib_attack_to_double: Option<(String, usize)>,
     pub vambrace_triggering_card: Option<(String, usize)>,
+    pub shivs_played_this_turn: Option<u32>,
     /// Run gold. Optional — older producers omit it. Gates in-combat relic
     /// hooks (SealOfGold spends 5 gold for +1 energy at every player turn
     /// start); rebuilt without it the hook could never fire — 90 of the 178
@@ -529,6 +530,11 @@ fn attacks_this_turn(buckets: Option<[u32; 6]>) -> i32 {
 ///   `CardDiscardedEntry` count, Memento Mori's multiplier; the engine's
 ///   `TurnEvents::cards_discarded_this_turn`). The emitter has written it
 ///   since GH #1197; the parse dropped it. Main seat only.
+/// * `card_plays_finished_this_combat`: the player's card plays that finished
+///   this combat (C# `CardPlaysFinished`, Gold Axe's multiplier; the engine's
+///   `TurnEvents::player_card_plays_this_combat`). Whispering Earring's
+///   turn-1 auto-plays finish before the first screen, so without it a
+///   rebuilt Gold Axe hits short by their count (GH #1907). Main seat only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeatHistory {
     pub unblocked_hits_this_combat: u32,
@@ -540,6 +546,7 @@ pub struct SeatHistory {
     pub cards_drawn_this_combat: u32,
     pub cards_generated_this_combat: u32,
     pub discards_this_turn: u32,
+    pub card_plays_finished_this_combat: u32,
 }
 
 /// The play tag a board's earlier card block gains carry in
@@ -587,6 +594,11 @@ fn parse_seat_history<V: WireValue>(d: &V, path: &str) -> WireResult<SeatHistory
         Some(_) => extract_u32(d, path, "discards_this_turn")?,
         None => 0,
     };
+    let card_plays_finished_this_combat =
+        match extract_optional(d, "card_plays_finished_this_combat") {
+            Some(_) => extract_u32(d, path, "card_plays_finished_this_combat")?,
+            None => 0,
+        };
     let mut powered_hits_this_turn = Vec::new();
     if let Some(v) = extract_optional(d, "powered_hits_this_turn") {
         let list_path = format!("{path}.powered_hits_this_turn");
@@ -608,16 +620,18 @@ fn parse_seat_history<V: WireValue>(d: &V, path: &str) -> WireResult<SeatHistory
         cards_drawn_this_combat,
         cards_generated_this_combat,
         discards_this_turn,
+        card_plays_finished_this_combat,
     })
 }
 
 /// A seat's turn so far, from its `SeatHistory`: the cards it exhausted and
-/// its card block gains, each as one earlier play (GH #989).
+/// its card block gains, each as one earlier play of its own (GH #989), so
+/// the count reads back the same whether gains or plays are counted.
 fn seed_turn_history(log: &mut sts2_core::TurnEvents, h: &SeatHistory) {
     log.cards_exhausted_this_turn = h.cards_exhausted_this_turn;
     if !log.public_block_history {
         log.unmovable_card_block_plays = (0..h.card_block_gains_this_turn)
-            .map(|_| EARLIER_PLAY_TAG)
+            .map(|i| EARLIER_PLAY_TAG - i)
             .collect();
     }
 }
@@ -1408,6 +1422,7 @@ fn apply_seat_histories(state: &mut CoreCombatState, parsed: &ParsedState) {
     state.combat_log.extra_turns_taken_this_combat = h.extra_turns_taken_this_combat;
     state.cards_drawn = u16::try_from(h.cards_drawn_this_combat).unwrap_or(u16::MAX);
     state.player.generated_cards_this_combat = h.cards_generated_this_combat;
+    state.combat_log.player_card_plays_this_combat = h.card_plays_finished_this_combat;
     state.combat_log.cards_discarded_this_turn =
         u16::try_from(h.discards_this_turn).unwrap_or(u16::MAX);
     seed_turn_history(&mut state.combat_log, h);
@@ -1760,6 +1775,9 @@ fn parse_player<V: WireValue>(d: &V) -> WireResult<ParsedPlayer> {
     // (rung-3 stall vs Ceremonial Beast, 2026-07-12). Absent → zeros, so
     // wire producers that don't track it (bridge) stay valid.
     let cards_played_this_turn = parse_play_buckets(d, "$.player")?;
+    let shivs_played_this_turn = extract_optional(d, "shivs_played_this_turn")
+        .map(|_| extract_u32(d, "$.player", "shivs_played_this_turn"))
+        .transpose()?;
 
     let cards_started_this_turn = optional_u32_list(d, "cards_started_this_turn")?
         .map(|v| {
@@ -1833,6 +1851,7 @@ fn parse_player<V: WireValue>(d: &V) -> WireResult<ParsedPlayer> {
         next_card_play,
         pen_nib_attack_to_double,
         vambrace_triggering_card,
+        shivs_played_this_turn,
         gold,
         bound_card_played_this_turn,
         hp_lost_this_turn,
@@ -2959,7 +2978,30 @@ pub fn monster_kind_from_python_name(s: &str) -> Option<MonsterKind> {
     kinds().find(|k| pascal_to_upper_snake(k.python_name()) == upper)
 }
 
+/// Vestigial power kinds that share their wire name with the live kind
+/// (`DevourLife` / `DevourLifePower` = "DEVOUR_LIFE", `SicEm` / `SicEmPower`
+/// = "SIC_EM"). C# has one power each (`DevourLifePower.cs`, `SicEmPower.cs`);
+/// the cards apply the `*Power` kind and only it has hook arms, so the parser
+/// never resolves a name to these (GH #2066).
+pub const VESTIGIAL_POWER_KINDS: [PowerKind; 2] = [PowerKind::DevourLife, PowerKind::SicEm];
+
+/// C# power ids (minus `_POWER`) the engine keeps under another name.
+/// v0.113.0 renamed `AmbergrisPower` to `ExtraTurnPower` (same body; The
+/// Hanged Man and the Ambergris potion apply it), and the engine kept
+/// [`PowerKind::Ambergris`] for every build.
+pub const POWER_NAME_ALIASES: &[(&str, &str)] = &[("EXTRA_TURN", "AMBERGRIS")];
+
+/// `s` with a [`POWER_NAME_ALIASES`] rename undone.
+#[must_use]
+pub fn canonical_power_name(s: &str) -> &str {
+    POWER_NAME_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == s)
+        .map_or(s, |(_, name)| name)
+}
+
 pub fn power_kind_from_python_name(s: &str) -> Option<PowerKind> {
+    let s = canonical_power_name(s);
     // The v0.111.0-only powers (GH #794) sit outside `PowerKind::all()`; a name
     // that only exists in that build can only come from a v0.111.0 state, so
     // resolving it here leaves every v0.107.1 parse unchanged.
@@ -2968,6 +3010,7 @@ pub fn power_kind_from_python_name(s: &str) -> Option<PowerKind> {
         .chain(PowerKind::V0111_ONLY.iter())
         .chain(PowerKind::V0113_ONLY.iter())
         .copied()
+        .filter(|k| !VESTIGIAL_POWER_KINDS.contains(k))
         .find(|k| k.python_name() == s)
 }
 
@@ -2987,6 +3030,7 @@ pub fn card_id_from_python_name(s: &str) -> Option<CardId> {
             .iter()
             .chain(CardId::V0111_ONLY.iter())
             .chain(CardId::V0113_ONLY.iter())
+            .chain(CardId::V0114_ONLY.iter())
             .copied()
     };
     if let Some(c) = ids().find(|k| k.to_python_name() == s) {
@@ -3047,6 +3091,17 @@ pub fn registry_names_for(kind: &str) -> Result<Vec<String>, String> {
                 set.insert(k.python_name());
             }
         }
+        "relic_kind_any" => {
+            // Every build's combat relics, for checking a carried board id
+            // (GH #1522): what `relic_kind_from_python_name` parses. "relic"
+            // leaves out the v0.113.0-only ones (an embedding universe), so
+            // the board import dropped Wuppy and its counter; "relic_any" is
+            // the run's `RelicId` universe, which holds run-only relics
+            // (Dowsing Rod) no combat can hold.
+            for k in RELIC_KINDS {
+                set.insert(k.python_name());
+            }
+        }
         "monster" => {
             for k in MONSTER_KINDS {
                 set.insert(k.python_name());
@@ -3080,6 +3135,33 @@ pub fn registry_names_for(kind: &str) -> Result<Vec<String>, String> {
                 set.insert(k.python_name());
             }
         }
+        "card_v0113" => {
+            // The v0.113.0 e2e lane's card universe (`sts2_e2e::sctx`,
+            // `combat_ctx.tokens`): `card_any` as v0.113.0 left it. Its sorted
+            // order is a trained net's embedding rows, so a later build's
+            // cards (v0.114.0's Optimism, Twin Shot) must not land in it.
+            for k in CardId::all()
+                .iter()
+                .chain(&CardId::V0111_ONLY)
+                .chain(&CardId::V0113_ONLY)
+            {
+                set.insert(k.to_python_name());
+            }
+        }
+        "card_v0114" => {
+            // The v0.114.0 e2e lane's card universe: `card_any` as v0.114.0
+            // left it (v0.113.0's plus Optimism and Twin Shot; Rapid Shot
+            // stays a row). Frozen like `card_v0113`, so a later build's
+            // cards do not shift a v0.114.0 net's sorted rows.
+            for k in CardId::all()
+                .iter()
+                .chain(&CardId::V0111_ONLY)
+                .chain(&CardId::V0113_ONLY)
+                .chain(&CardId::V0114_ONLY)
+            {
+                set.insert(k.to_python_name());
+            }
+        }
         "card_any" => {
             // Every build's cards, for checking a carried id -- the cards'
             // `power_any`. "card" is the PPO vocab, frozen at v0.111.0 (its
@@ -3090,6 +3172,7 @@ pub fn registry_names_for(kind: &str) -> Result<Vec<String>, String> {
                 .iter()
                 .chain(&CardId::V0111_ONLY)
                 .chain(&CardId::V0113_ONLY)
+                .chain(&CardId::V0114_ONLY)
             {
                 set.insert(k.to_python_name());
             }
@@ -3129,7 +3212,7 @@ pub fn registry_names_for(kind: &str) -> Result<Vec<String>, String> {
         }
         other => {
             return Err(format!(
-                "unknown registry kind `{other}` (expected one of: relic, relic_id, relic_any, card, card_any, monster, monster_any, power, power_all, power_any, potion, potion_any, orb, event, event_any, boss, enchantment)"
+                "unknown registry kind `{other}` (expected one of: relic, relic_id, relic_any, relic_kind_any, card, card_any, card_v0113, card_v0114, monster, monster_any, power, power_all, power_any, potion, potion_any, orb, event, event_any, boss, enchantment)"
             ));
         }
     }
@@ -3480,13 +3563,8 @@ fn build_card(
     // invisible to every card-type-gated surface (CuriousPower's own Power
     // discount, targeting legality).
     //
-    // The RIDER still cannot be recovered from any live producer. It is a
-    // public `[SavedProperty]` on the C# side (`MadScience.cs:125-137`
-    // `TinkerTimeRider`), so the mod only has to put its enum name on the Card
-    // object as `tinker_time_rider` (`"Curious"`, `"Improvement"`, …) and the
-    // `tinker_time_rider` key parsed above picks it up with no further change
-    // here. Until then a live Power-mode MadScience reconstructs with the
-    // correct type and cost but no rider effect.
+    // The live bridge now sends MadScience.cs:125-137 TinkerTimeRider by
+    // enum name. Older snapshots still lack the rider, so keep the fallback.
     if card_id == CardId::MadScience {
         use sts2_content::cards::colorless::{
             mad_science_variant_of, set_mad_science_variant, TinkerTimeRider,
@@ -3706,6 +3784,10 @@ const WIRE_MOVE_STATE_ALIASES: &[(MonsterKind, &str, &str)] = &[
     (MonsterKind::TheInsatiable, "THRASH_MOVE", "THRASH_1"),
     (MonsterKind::TorchHeadAmalgam, "TACKLE_MOVE", "TACKLE_1"),
     (MonsterKind::Tunneler, "BELOW_MOVE", "BELOW_MOVE_1"),
+    // v0.113.1 renames the burrowed attack (Tunneler.cs:74, "BELOW_MOVE" in
+    // v0.111.0); the relaxed matcher compares "FROM_BELOW" with "BELOW_1"
+    // (GH #2071).
+    (MonsterKind::Tunneler, "FROM_BELOW_MOVE", "BELOW_MOVE_1"),
     (MonsterKind::Tunneler, "STUNNED", "DIZZY_MOVE"),
     (MonsterKind::TurretOperator, "UNLOAD_MOVE", "UNLOAD_MOVE_1"),
     (MonsterKind::TwigSlimeM, "POKEY_POUNCE_MOVE", "CLUMP_SHOT"),
@@ -4539,6 +4621,9 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
             buckets.iter().copied().fold(0u32, u32::saturating_add);
         state.combat_log.public_finished_history = true;
     }
+    if let Some(count) = parsed.player.shivs_played_this_turn {
+        state.player.shivs_played_this_turn = count;
+    }
     if let Some(buckets) = parsed.player.cards_started_this_turn {
         state.combat_log.cards_started_this_turn = buckets;
         state.player.card_plays_started_this_turn =
@@ -4582,7 +4667,7 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
         .flatten()
         .copied()
         .chain(parsed.player.current_card_play)
-        .filter(|&tag| tag != EARLIER_PLAY_TAG)
+        .filter(|&tag| tag < sts2_core::UNMOVABLE_RETIRED_FLOOR)
         .max();
     let minimum_next = largest_tag.map_or(0, |n| n.saturating_add(1));
     if parsed
@@ -4691,6 +4776,10 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
         // after an Attack gave the turn-end block anyway (GH #989).
         if r.kind == RelicKind::RippleBasin && r.counter.is_none() {
             counter = attacks_this_turn(parsed.player.cards_played_this_turn);
+        }
+        if r.kind == RelicKind::ArtOfWar && r.counter.is_none() {
+            // Bit 0 records whether the player has attacked this turn.
+            counter = i32::from(attacks_this_turn(parsed.player.cards_played_this_turn) > 0);
         }
         // Brilliant Scarf's counter is the turn's card plays; C# hides it
         // once the free fifth card has been played (`ShowCounter`), so a
@@ -4891,22 +4980,16 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
     // the search just runs against a pile whose order means something other
     // than what the flag claims. Verify rather than trust.
     //
-    // What this catches is PIN/SEGMENT coherence: canonical form is
-    // `[pinned_top …, sorted middle …, pinned_bottom …]`, the pins ride the
-    // wire as indices into `draw_pile`, so a pin the listed order
-    // contradicts is a real, detectable lie.
-    //
-    // What it CANNOT catch — stated plainly because the check looks
-    // stronger than it is — is an unpinned materialized shuffle. "Canonical"
-    // means uid-ascending, and uids are an engine-internal creation order
-    // the wire does not carry: `alloc_card_into` mints them positionally
-    // just above, so ANY listed order arrives uid-ascending. The residual
-    // exposure is small (the listed order survives ingest either way, so a
-    // liar gets only the belief-mode RNG consumption it asked for) and the
-    // real defense is upstream: `blindfold::belief_root` is the flag's only
-    // writer. Both halves are pinned by tests in `tests/round_trip.rs`.
+    // Canonical form is `[pinned_top …, sorted middle …, pinned_bottom …]`,
+    // the middle sorted by card content, then uid (`blindfold::canonical_key`,
+    // GH #1969). The pins ride the wire as indices into `draw_pile`, and the
+    // cards' content rides it too, so both a pin the listed order contradicts
+    // and a middle listed out of content order are detectable lies. The uids
+    // the wire does not carry (`alloc_card_into` mints them positionally just
+    // above) only order identical copies, which therefore always pass. Both
+    // are pinned by tests in `tests/round_trip.rs`.
     if state.player.deferred_draw_order
-        && !sts2_core::blindfold::unknown_middle_is_canonical(&state.player)
+        && !sts2_core::blindfold::unknown_middle_is_canonical(&state.player, &state.cards)
     {
         return Err(schema_err(
             "$.deck.deferred_draw_order",
@@ -5114,7 +5197,13 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
         // move the wire is telegraphing, so only then may `ingest_intent`
         // read a base magnitude off it.
         let mut ai_at_wire_move = false;
-        let ai: Option<MonsterAi> = m.move_state.as_deref().and_then(|ms| {
+        // A corpse with no move named still gets its machine (GH #1959): an
+        // Illusion's revive move is synthetic (`IllusionPower.cs:83`), so a
+        // tracker reading the board cannot name it, and the corpse it rebuilt
+        // revived AI-less. The `is_dead` fallback below keeps the default
+        // initial state.
+        let corpse_move = m.is_dead.then_some("");
+        let ai: Option<MonsterAi> = m.move_state.as_deref().or(corpse_move).and_then(|ms| {
             // At the wire's ascension (GH #840) and game build (GH #787). C#
             // resolves every attack magnitude through
             // `GetValueIfAscension(DeadlyEnemies, …)` (e.g.
@@ -5183,8 +5272,23 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
         // the 1st revive, removed on the 2nd — `adaptable_after_death`), and
         // the telegraphed MULTI_CLAW hit count is Base(3) + extra.
         let mut ai = ai;
+        // v0.114.0 strips PainfulStabs when the 2nd form dies (its
+        // `ShouldPowerBeRemovedAfterOwnerDeath` override is gone), so a 2nd-form
+        // corpse awaiting its last revive shows only Adaptable. Its max HP
+        // still names the form: `Revive(SecondFormHp)` set it (TestSubject.cs:
+        // 277, 342-346; single-player, where the HP is not scaled).
+        let second_form_corpse = || {
+            parsed.game_version >= sts2_core::GameVersion::V0_114_0
+                && m.is_dead
+                && m.powers.iter().any(|p| p.kind == PowerKind::Adaptable)
+                && matches!(
+                    m.max_hp,
+                    sts2_core::monsters::test_subject::SECOND_FORM_HP
+                        | sts2_core::monsters::test_subject::SECOND_FORM_HP_TOUGH
+                )
+        };
         if m.kind == MonsterKind::TestSubject
-            && m.powers.iter().any(|p| p.kind == PowerKind::PainfulStabs)
+            && (m.powers.iter().any(|p| p.kind == PowerKind::PainfulStabs) || second_form_corpse())
         {
             for pu in &mpowers {
                 if let Some(p) = state.powers.get_mut_by_id(pu.0) {
@@ -5209,6 +5313,18 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
             // to the 3rd-form moveset, matching `adaptable_after_death`.
             if let Some(ai) = ai.as_mut() {
                 ai.set_counter(1);
+            }
+        }
+        // The 3rd form carries Nemesis, applied on the 2nd revive
+        // (`adaptable_after_death`): both revives are spent. A 3rd form
+        // rebuilt on RESPAWN (a referee view's tracker follows the revive
+        // move) otherwise routes REVIVE_BRANCH to the 2nd form's MULTI_CLAW
+        // instead of PHASE3_LACERATE (GH #1933).
+        if m.kind == MonsterKind::TestSubject
+            && m.powers.iter().any(|p| p.kind == PowerKind::Nemesis)
+        {
+            if let Some(ai) = ai.as_mut() {
+                ai.set_counter(2);
             }
         }
 
@@ -5436,6 +5552,33 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
                 ai.set_buff_amount("INCREASING_INTENSITY_MOVE", PowerKind::Strength, base + n);
             }
         }
+        // WaterfallGiant `CurrentPressureGunDamage` (a private C# field, +5
+        // after each PRESSURE_GUN hit, `WaterfallGiant.PressureGunMove`). The
+        // engine ramps the move table's damage instead, which a rebuild
+        // starts over: the rebuilt giant forecast its base damage after a
+        // Pressure Gun (Spire Bench seed 180001621, GH #1908). The
+        // performed-move log counts the hits.
+        if m.kind == MonsterKind::WaterfallGiant {
+            if let Some(ai) = ai.as_mut() {
+                let guns = ai
+                    .move_history()
+                    .iter()
+                    .filter(|id| **id == "PRESSURE_GUN")
+                    .count();
+                let ramp = i32::try_from(guns).unwrap_or(i32::MAX).saturating_mul(5);
+                if ramp > 0 {
+                    if let Some(sts2_core::monster_ai::MonsterState::Move(mv)) =
+                        std::sync::Arc::make_mut(&mut ai.states).get_mut("PRESSURE_GUN")
+                    {
+                        for intent in &mut mv.intents {
+                            if let sts2_core::Intent::Attack { damage } = intent {
+                                *damage = damage.saturating_add(ramp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         state.creatures.push(Creature {
             id: cid,
             // The engine's dead-convention is `current_hp <= 0`; clamp in
@@ -5560,6 +5703,40 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
         }
         if let Some((_, uid)) = live.iter().find(|(i, _)| *i == ovi_pos) {
             state.set_enemy_slot(*uid, OVICOPTER_SLOT);
+        }
+    }
+
+    // --- Living Fog bomb slots ---
+    //
+    // `LivingFogNormal.Slots = ["bomb1", .., "bomb5", "livingFog"]`: the fog
+    // holds slot 5 and BLOAT gives each Gas Bomb the LOWEST slot no living
+    // enemy holds (`EncounterModel.GetNextSlot`, `FirstOrDefault`).
+    // `living_fog_bloat_effect` reads the free slot from `enemy_slot()`:
+    // left unstamped, every bomb slot looks free and a sixth living bomb is
+    // summoned. The bombs' exact slots are not on the wire; the k listed
+    // living bombs take the bottom k bomb slots in order (exact unless a
+    // lower bomb died while a higher one lived). Same best-effort contract
+    // as the Ovicopter stamp above.
+    if let Some(fog_pos) = parsed
+        .encounter
+        .iter()
+        .position(|e| e.kind == MonsterKind::LivingFog && !e.is_dead && !e.is_escaped)
+    {
+        const LIVING_FOG_SLOT: u8 = 5;
+        let mut bombs = 0u8;
+        for ((i, e), uid) in parsed
+            .encounter
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_escaped)
+            .zip(enemy_uids.iter())
+        {
+            if i == fog_pos {
+                state.set_enemy_slot(*uid, LIVING_FOG_SLOT);
+            } else if !e.is_dead && e.kind == MonsterKind::GasBomb && bombs < LIVING_FOG_SLOT {
+                state.set_enemy_slot(*uid, bombs);
+                bombs += 1;
+            }
         }
     }
 
@@ -6387,6 +6564,36 @@ mod tests {
     }
 
     #[test]
+    fn power_names_resolve_to_the_live_kind() {
+        // GH #2066: `DevourLife` / `DevourLifePower` and `SicEm` / `SicEmPower`
+        // share a wire name; the card applies (and every hook reads) the
+        // `*Power` kind, so the parser must return it.
+        assert_eq!(
+            power_kind_from_python_name("DEVOUR_LIFE"),
+            Some(PowerKind::DevourLifePower)
+        );
+        assert_eq!(
+            power_kind_from_python_name("SIC_EM"),
+            Some(PowerKind::SicEmPower)
+        );
+        // Every other kind's name parses back to that kind.
+        for &k in PowerKind::all()
+            .iter()
+            .chain(PowerKind::V0111_ONLY.iter())
+            .chain(PowerKind::V0113_ONLY.iter())
+        {
+            if VESTIGIAL_POWER_KINDS.contains(&k) {
+                continue;
+            }
+            assert_eq!(
+                power_kind_from_python_name(k.python_name()),
+                Some(k),
+                "{k:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reverse_lookups_round_trip() {
         assert_eq!(
             relic_kind_from_python_name("BURNING_BLOOD"),
@@ -6403,6 +6610,11 @@ mod tests {
         assert_eq!(
             power_kind_from_python_name("STRENGTH"),
             Some(PowerKind::Strength)
+        );
+        // v0.113.0 renamed `AmbergrisPower` to `ExtraTurnPower`.
+        assert_eq!(
+            power_kind_from_python_name("EXTRA_TURN"),
+            Some(PowerKind::Ambergris)
         );
         assert_eq!(
             potion_kind_from_python_name("ATTACK_POTION"),

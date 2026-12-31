@@ -58,6 +58,7 @@ pub fn ironclad_content_callbacks() -> ContentCallbacks {
         ),
         generate_extra_combat_card_reward: Some(generate_extra_combat_card_reward),
         roll_hook_card_reward: Some(roll_hook_card_reward),
+        roll_event_card_reward: Some(roll_event_card_reward),
         generate_boss_relic_pool: Some(generate_boss_relic_pool),
         setup_boss_relic_ancient: Some(setup_boss_relic_ancient),
         generate_treasure_relic_pools: Some(generate_treasure_relic_pools),
@@ -79,6 +80,9 @@ pub fn ironclad_content_callbacks() -> ContentCallbacks {
         // unspecified `Reward::Potion` sentinels (Lost Coffer / event
         // "procure 1 random potion") drained by the run loop.
         roll_potion_reward_kind: Some(roll_out_of_combat_potion_kind),
+        // GH #2135: the Crystal Sphere played a click at a time.
+        crystal_sphere_hidden_cells: Some(crate::events::crystal_sphere::pending_hidden_cells),
+        crystal_sphere_click: Some(crate::events::crystal_sphere::click_pending),
         // GH #1606: an out-of-combat Entropic Brew's fills.
         roll_entropic_brew_potion: Some(roll_entropic_brew_potion),
         roll_neows_bones_curse: Some(crate::relics::neow_relics::roll_neows_bones_curse),
@@ -1430,7 +1434,18 @@ fn room_card_reward_context(rs: &RunState) -> &'static str {
 /// owner)` (TheHunt.cs:47, both builds). Rolled like the room's own reward
 /// (Encounter source, pity-updating) but without `IsFromCombat`, so
 /// v0.111.0 LastingCandy leaves it alone (`LastingCandy.cs:122`).
+///
+/// v0.115.0 in a Blitz run takes the mode's own options instead
+/// (TheHunt.cs:48-49): the room's fixed rarity at uniform odds, with
+/// `IsFromCombat`, so the Blitz upgrades apply
+/// ([`crate::blitz::roll_room_card_reward`]).
+///
+/// [decompiled C# omitted — see the cited path]
 pub fn generate_extra_combat_card_reward(rs: &mut RunState) -> sts2_core::runstate::CardReward {
+    if rs.game_mode.is_blitz() && rs.game_version >= sts2_core::GameVersion::V0_115_0 {
+        let cards = crate::blitz::roll_room_card_reward(rs);
+        return sts2_core::runstate::CardReward::from_cards(&cards);
+    }
     let character = rs.character_id;
     let opts = CardRewardGenerationOptions {
         context: room_card_reward_context(rs),
@@ -1458,6 +1473,80 @@ pub fn roll_hook_card_reward(rs: &mut RunState, room: RoomType) -> sts2_core::ru
     let character = rs.character_id;
     let cards = crate::cards::spec_index::roll_card_reward_cards(rs, opts, character);
     sts2_core::runstate::CardReward::from_cards(&cards)
+}
+
+/// Populate an event's or relic's own `CardReward` from its creation
+/// options: `CardFactory.CreateForReward(player, OptionCount, options)`, then
+/// `TryModifyCardRewardOptions` (`IsCardReward`) and any `AfterGenerated`
+/// (`CardReward.Populate`, `CardReward.cs:154-174`, v0.114.0; same in
+/// v0.111.0 and v0.113.1). The event or relic calls it for the first offer
+/// and the run loop again for a Driftwood reroll (`CardReward.Reroll`
+/// populates from `RerollOptions`, the same options), so the two draw alike
+/// (GH #2061). The returned reward carries its reroll recipe.
+pub fn roll_event_card_reward(
+    rs: &mut RunState,
+    roll: sts2_core::runstate::EventCardRoll,
+) -> sts2_core::runstate::CardReward {
+    use crate::cards::spec_index as si;
+    use sts2_core::runstate::EventCardRoll as R;
+    let cards = match roll {
+        R::Colorless => {
+            let ids = si::roll_colorless_reward_options_no_upgrade(rs, 3);
+            let cards: Vec<sts2_core::Card> = ids
+                .into_iter()
+                .filter_map(|id| si::card_pod_from_id(id, false))
+                .collect();
+            rs.offer_card_slate(cards, true)
+        }
+        R::CharacterNoUpgrade => {
+            let cards = si::roll_noncombat_card_reward_cards_no_upgrade(rs, 3);
+            rs.offer_card_slate(cards, true)
+        }
+        R::UniformRarity {
+            pool,
+            rarity,
+            count,
+            upgrade_roll,
+            pool_mods,
+        } => {
+            let cards = si::roll_uniform_rarity_reward_cards_with(
+                rs,
+                pool,
+                si::reward_rarity_to_card_rarity(rarity),
+                usize::from(count),
+                pool_mods,
+                upgrade_roll,
+                None,
+            );
+            rs.offer_card_slate(cards, true)
+        }
+        R::CrystalSphere { rarity } => {
+            // The event's Rng, left where the set's populates (and any
+            // earlier reroll) left it (`WithRngOverride(rng)`).
+            let Some(mut rng) = rs.crystal_sphere_reward_rng.take() else {
+                return sts2_core::runstate::CardReward::empty();
+            };
+            let character = rs.character_id;
+            let cards = si::roll_uniform_rarity_reward_cards(
+                rs,
+                character,
+                si::reward_rarity_to_card_rarity(rarity),
+                crate::events::crystal_sphere::CARD_REWARD_OPTIONS,
+                true,
+                Some(&mut rng),
+            );
+            rs.crystal_sphere_reward_rng = Some(rng);
+            rs.offer_card_slate(cards, true)
+        }
+        R::FutureOfPotions { rarity, card_type } => {
+            crate::events::act2_hive_wave_b::roll_future_of_potions_slate(
+                rs,
+                si::reward_rarity_to_card_rarity(rarity),
+                card_type,
+            )
+        }
+    };
+    sts2_core::runstate::CardReward::from_cards(&cards).with_reroll(roll)
 }
 
 /// Offer up to 3 boss-relic choices from `run_state.boss_relic_pool`
@@ -2176,6 +2265,49 @@ mod tests {
         assert_eq!(reward.options.len(), 3);
         assert_eq!(reward.upgraded.len(), 3);
         assert_eq!(rs.rng.rewards.counter() - before, 9);
+    }
+
+    /// v0.115.0 TheHunt in a Blitz run rolls its extra reward with
+    /// `BlitzRunModel.GetCardRewardOptions` (TheHunt.cs:48-49): the room's
+    /// fixed rarity at uniform odds, three `Rewards` draws in act 1.
+    /// v0.114.0 used `ForRoom` there too (nine draws); outside Blitz both
+    /// builds still do.
+    #[test]
+    fn the_hunt_reward_uses_the_blitz_options_on_v0115() {
+        use crate::cards::spec_index::rarity_for_card_id;
+        use crate::cards::types::CardRarity;
+        use sts2_core::runstate::{Room, RoomType, RunState};
+        use sts2_core::{GameMode, GameVersion};
+        crate::relics::dispatch::ensure_installed();
+        for (version, mode, draws) in [
+            (GameVersion::V0_115_0, GameMode::Blitz, 3),
+            (GameVersion::V0_114_0, GameMode::Blitz, 9),
+            (GameVersion::V0_115_0, GameMode::Standard, 9),
+        ] {
+            let mut rs = RunState::new();
+            rs.game_version = version;
+            rs.game_mode = mode;
+            rs.character_id = CharacterId::Silent;
+            rs.act_index = 1;
+            rs.current_room = Some(Room::new(RoomType::Elite));
+            let before = rs.rng.rewards.counter();
+            let reward = generate_extra_combat_card_reward(&mut rs);
+            assert_eq!(reward.options.len(), 3, "{version:?} {mode:?}");
+            assert_eq!(
+                rs.rng.rewards.counter() - before,
+                draws,
+                "{version:?} {mode:?}"
+            );
+            if draws == 3 {
+                for cid in &reward.options {
+                    assert_eq!(
+                        rarity_for_card_id(*cid),
+                        Some(CardRarity::Uncommon),
+                        "an Elite room's Blitz reward is Uncommon"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

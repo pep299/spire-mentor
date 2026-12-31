@@ -29,7 +29,7 @@ itself (or shows a QR code with --steam-qr); this script never sees them.
 
 Tiers (each includes the ones before it):
     engine     nothing to import — the Rust workspace builds and tests as-is
-    oracle     sts2-pycli/lib/<ver>/ (IL-patched game DLLs) + localization_eng/
+    oracle     sts2-pycli/lib/<ver>/ (game DLLs) + localization_eng/
                -> the C# oracle, the parity harness, the full pytest suite
     workbench  + decompiled source, wiki data JSON, art (atlases, VFX, rooms
                and scenes, card frames, creature rigs), the sfx map, card
@@ -82,7 +82,7 @@ LOG = ROOT / "logs" / "import-game.log"
 # (sts2-rs/crates/sts2-workbench/data/game/<ver>/) — GH #801 — plus its display
 # tables: sts2-pycli/web/public/<ver>/{sfx_map,card_text}.json and
 # sts2-pycli/python/workbench/data/<ver>/card_db.json (GH #877).
-SUPPORTED_VERSIONS = ("v0.107.1", "v0.111.0", "v0.113.0")
+SUPPORTED_VERSIONS = ("v0.107.1", "v0.111.0", "v0.113.0", "v0.114.0", "v0.115.0")
 DEFAULT_VERSION = SUPPORTED_VERSIONS[0]
 
 TIERS = ["engine", "oracle", "workbench", "sound"]
@@ -106,11 +106,17 @@ DEPOT_MANIFESTS = {
     # v0.113.1 (commit d09d48e5), the hotfix that replaced v0.113.0
     # (5756684179086186957) on public-beta; it is imported as v0.113.0.
     "v0.113.0": "8445808044584180628",
+    # v0.114.0 (commit a7b9a9c0), public-beta 2026-11-25.
+    "v0.114.0": "4050608647829094730",
+    # v0.115.0 (commit 5b7e59a8), public-beta 2026-12-10.
+    "v0.115.0": "2411481751389687372",
 }
 DEPOT_BRANCHES = {
     "v0.107.1": "public",
     "v0.111.0": "public",
     "v0.113.0": "public-beta",
+    "v0.114.0": "public-beta",
+    "v0.115.0": "public-beta",
 }
 # What the import reads from a build; the rest (the ~0.9 GB executable) is skipped.
 DOWNLOAD_FILES = [
@@ -662,14 +668,12 @@ def build_steps(build: Path, version: str) -> list[Step]:
             return not fh.read(24).startswith(b"version https://git-lfs")
 
     def has_lib() -> bool:
-        # The DLLs alone are not the output: setup_oracle.py also IL-patches
-        # sts2.dll (leaving sts2.dll.original behind) and builds the harness. A
-        # run that was interrupted after the copy must not count as done.
+        # The DLLs alone are not the output: setup_oracle.py also builds the
+        # harness. A run that was interrupted after the copy must not count as done.
         lib = PYCLI / "lib" / version
         harness = PYCLI / "src/Sts2Headless/bin" / version / "Debug/net9.0"
         return (
             all(real_file(lib / d) for d in GAME_DLLS)
-            and (lib / "sts2.dll.original").is_file()
             and (harness / "Sts2Headless.dll").is_file()
         )
 
@@ -888,7 +892,7 @@ def build_steps(build: Path, version: str) -> list[Step]:
                           WIKI, wiki_env)
 
     return [
-        Step(f"game DLLs -> sts2-pycli/lib/{version}/ (IL-patched) + C# oracle build", "oracle", has_lib, oracle_lib,
+        Step(f"game DLLs -> sts2-pycli/lib/{version}/ + C# oracle build", "oracle", has_lib, oracle_lib,
              ("dotnet",), versioned=True),
         Step("pck localization + atlases -> sts2-wiki/extracted/", "oracle",
              lambda: (extracted / "localization").is_dir(), extract_pck, ("uv",), versioned=True),

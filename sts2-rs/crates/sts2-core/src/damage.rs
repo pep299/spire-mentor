@@ -399,14 +399,20 @@ pub(crate) fn strip_powers_on_adaptable_death(state: &mut CombatState, dead: Cre
     if !has_revive_power {
         return;
     }
+    // v0.114.0 dropped PainfulStabs' `ShouldPowerBeRemovedAfterOwnerDeath`
+    // override, so the death strips it there. Not while enemies perform their
+    // moves, though: v0.114 `Kill` leaves the powers of a creature that
+    // `IsPerformingMove` / `IsAttacking` in place until its move ends
+    // (CreatureCmd.cs:752-769, MonsterModel.cs:599-612), so a TestSubject that
+    // dies to Thorns in its own attack still owes that attack's Wounds
+    // (`AttackCommand`'s `Hook.AfterAttack`, :704). Respawn #2 removes it.
+    let stabs_survive = state.game_version < crate::GameVersion::V0_114_0
+        || state.phase == crate::CombatPhase::EnemyTurnExec;
     let survives = |kind: PowerKind| {
         matches!(
             kind,
-            PowerKind::Adaptable
-                | PowerKind::PainfulStabs
-                | PowerKind::Nemesis
-                | PowerKind::Reattach
-        )
+            PowerKind::Adaptable | PowerKind::Nemesis | PowerKind::Reattach
+        ) || (stabs_survive && kind == PowerKind::PainfulStabs)
     };
     let creature_power_uids: smallvec::SmallVec<[std::num::NonZeroU32; 8]> =
         creature.powers.iter().map(|u| u.0).collect();
@@ -779,6 +785,19 @@ fn apply_damage_with_final_impl(
         };
     }
 
+    // A hit that is not one of the player's own attack hits (`ValueProp.Move`
+    // from the player or their Osty) belongs to no `AttackCommand` the player
+    // has open: a relic or power's `CreatureCmd.Damage` (Charon's Ashes after
+    // Cinder's exhaust, Juggernaut after Fisticuffs' block), an orb, a
+    // teammate. Any attack that armed a Skittish latch has finished by then,
+    // so C# has already granted its block in `AfterAttack`
+    // (SkittishPower.cs:56-69, AttackCommand.cs:673) and this hit lands on it.
+    // A hit inside the player's attack (a reaction to one of its hits) still
+    // waits: the grant returns while `player_attack_hit_open` is set (GH #1970).
+    if !(props.contains(ValueProps::MOVE) && dealer_is_player_or_pet(state, dealer)) {
+        hooks::grant_latched_skittish(state);
+    }
+
     // Inside a multi-target `CreatureCmd.Damage` this hit's after-hit hooks
     // wait for every target's HP loss (see `with_deferred_enemy_deaths`).
     // The batch is held aside while this hit's first stage runs, so damage a
@@ -790,7 +809,24 @@ fn apply_damage_with_final_impl(
     // produce deferred-effect queue entries (Thorns: reflective
     // `Effect::DealHpLoss` to dealer) which the dispatcher drains internally
     // after the read-only walk via `apply_effects(state, &effects)`.
-    hooks::dispatch_before_damage_received(state, &ctx);
+    // v0.114.0 works the whole hit out (`GetDamageResults`, CreatureCmd.cs:312:
+    // block, every `ModifyHpLost` stage, the HP loss, as a dry run) BEFORE
+    // `BeforeDamageReceived` (:334), then applies those amounts
+    // (`ApplyDamageResults`, :596-615) with `DamageBlockInternal`'s and
+    // `LoseHpInternal`'s clamps. So a Thorns reflect that changes the target
+    // (Twine's block, an Inferno hit, a spent Buffer) does not change this
+    // hit's result. Earlier builds fired the hook first and computed after it.
+    //
+    // v0.115.0 keeps that result model but works the hit out again after the
+    // hook (CreatureCmd.cs:334-336), so the reflect counts once more; the
+    // first `GetDamageResults` (:312) is left feeding the hit VFX only:
+    //
+    // [decompiled C# omitted — see the cited path]
+    let results_first = state.game_version >= crate::GameVersion::V0_114_0;
+    let hook_before_results = !results_first || state.game_version >= crate::GameVersion::V0_115_0;
+    if hook_before_results {
+        hooks::dispatch_before_damage_received(state, &ctx);
+    }
 
     // Step 3-5: block absorption → modify_hp_lost pipeline → HP write. The
     // mutable creature borrow has to come AFTER the read-only
@@ -820,42 +856,58 @@ fn apply_damage_with_final_impl(
     // reflect onto the player's Osty eats the player's block first
     // (Necrobinder full seed 3674).
     let pet_of_player = state.player.pet_uid == Some(target);
-    let (unblocked, target_fully_blocked_arm) = {
-        let unblockable = props.contains(hooks::ValueProps::UNBLOCKABLE);
-        let owner_absorbed = if pet_of_player && !unblockable {
-            let a = final_damage.min(state.player.block).max(0);
-            state.player.block -= a;
-            // One block in C#: the player's mirror creature loses it too
-            // (F9 block-mirror check, GH #1197).
-            state.sync_creature_block_from_player();
-            a
+    let unblockable = props.contains(hooks::ValueProps::UNBLOCKABLE);
+    // The absorbed block is stripped right away on earlier builds, and after
+    // the hook (below) from v0.114.0.
+    let strip_block = |state: &mut CombatState, absorbed: i32| {
+        if pet_of_player {
+            if !unblockable {
+                state.player.block -= absorbed.min(state.player.block);
+                // One block in C#: the player's mirror creature loses it too
+                // (F9 block-mirror check, GH #1197).
+                state.sync_creature_block_from_player();
+            }
         } else {
-            0
-        };
-        let creature = &mut state.creatures[creature_idx];
-        let absorbed = if unblockable || pet_of_player {
-            owner_absorbed
-        } else {
-            final_damage.min(creature.block).max(0)
-        };
-        if !pet_of_player {
-            creature.block -= absorbed;
+            let creature = &mut state.creatures[creature_idx];
+            creature.block -= absorbed.min(creature.block);
         }
-        // C# `WasFullyBlocked` block-arm (CreatureCmd.cs:154): `!Unblockable &&
-        // (blockedDamage > 0 || target.Block > 0)` against the post-absorption
-        // block. The `unblockedDamage == 0` residual is folded in at the
-        // dispatch call below. (BowlbugRock's Imbalanced is enemy-only and never
-        // hosted on this creature-target path at this pin, but the value is
-        // computed faithfully for symmetry with the player path — bead
-        // `sts2-rs-0l7dd`.)
-        let fully_blocked_arm = !unblockable && (absorbed > 0 || creature.block > 0);
-        ((final_damage - absorbed).max(0), fully_blocked_arm)
     };
+    let absorbed = if unblockable {
+        0
+    } else if pet_of_player {
+        final_damage.min(state.player.block).max(0)
+    } else {
+        final_damage.min(state.creatures[creature_idx].block).max(0)
+    };
+    // The target's own block before this hit strips any, for v0.114.0's
+    // `WasBlockBroken` (`target.Block <= blocked`, read in the dry run).
+    let target_block_before = state.creatures[creature_idx].block;
+    if !results_first {
+        strip_block(state, absorbed);
+    }
+    // C# `WasFullyBlocked` block-arm (CreatureCmd.cs:154): `!Unblockable &&
+    // (blockedDamage > 0 || target.Block > 0)` against the post-absorption
+    // block (v0.114.0 reads it before the strip, which only differs when
+    // nothing was absorbed, i.e. when it is the same block). The
+    // `unblockedDamage == 0` residual is folded in at the dispatch call
+    // below. (BowlbugRock's Imbalanced is enemy-only and never hosted on this
+    // creature-target path at this pin, but the value is computed faithfully
+    // for symmetry with the player path — bead `sts2-rs-0l7dd`.)
+    let target_fully_blocked_arm = !unblockable
+        && (absorbed > 0
+            || if results_first {
+                target_block_before > 0
+            } else {
+                state.creatures[creature_idx].block > 0
+            });
+    let unblocked = (final_damage - absorbed).max(0);
 
     // Step 4: modify_hp_lost pipeline. Mirrors Python's guarded call at
     // damage.py:140-141 (`if combat is not None and remaining > 0`); the
     // `remaining > 0` short-circuit is preserved here so a zero-damage hit
     // doesn't touch the dispatcher walk (matches Python byte-for-byte).
+    // The Buffer stack a v0.114.0 dry run claims, spent once the hit applies.
+    let mut claimed_buffer = None;
     let modified_hp_loss = if unblocked > 0 {
         if bypass_hp_loss_cap {
             // Direct kill (C# `LoseHpInternal`): the lethal HP loss bypasses the
@@ -869,23 +921,61 @@ fn apply_damage_with_final_impl(
             // (relic fold, then Buffer — which spends a stack only when the
             // amount is still positive). See [`hp_lost_after_osty`].
             let pre_osty = hooks::modify_hp_lost_pre_osty(state, unblocked, &hp_lost_ctx);
-            hp_lost_after_osty(state, hp_lost_ctx.target, dealer, props, pre_osty)
+            if results_first {
+                let (amount, buffer) = hp_lost_after_osty_dry(
+                    state,
+                    hp_lost_ctx.target,
+                    dealer,
+                    props,
+                    pre_osty,
+                    true,
+                );
+                claimed_buffer = buffer;
+                amount
+            } else {
+                hp_lost_after_osty(state, hp_lost_ctx.target, dealer, props, pre_osty)
+            }
         }
     } else {
         0
     };
 
+    // v0.114.0: the dry run's HP, then the hook, then `ApplyDamageResults`
+    // (block, the `AfterModifyingHpLost*` reactions, the HP loss).
+    let dry_run_hp = state.creatures[creature_idx].current_hp;
+    if results_first {
+        if !hook_before_results {
+            hooks::dispatch_before_damage_received(state, &ctx);
+        }
+        strip_block(state, absorbed);
+        if let Some(pid) = claimed_buffer {
+            spend_buffer(state, pid);
+        }
+    }
+
     if unblocked > 0 && !bypass_hp_loss_cap {
         flash_intangible_on_target(state, hp_lost_ctx.target);
         flash_hardened_shell_on_target(state, hp_lost_ctx.target);
+        flash_hard_to_kill_on_hp_lost(state, hp_lost_ctx.target, unblocked);
     }
 
-    // Step 5: write HP loss.
+    // Step 5: write HP loss. From v0.114.0 the result is the dry run's
+    // (`LoseHpInternal(amount, dryRun: true)`: the HP lost against the HP
+    // before the hook, and whether that was lethal), and `ApplyDamageResults`
+    // writes that HP loss, clamped again at 0.
     let (hp_loss, blocked, just_died, pre_hp, post_hp) = {
         let creature = &mut state.creatures[creature_idx];
         let pre_hp = creature.current_hp;
-        let hp_loss = modified_hp_loss.min(creature.current_hp.max(0));
-        creature.current_hp -= modified_hp_loss;
+        let (hp_loss, written) = if results_first {
+            let lost = modified_hp_loss.min(dry_run_hp.max(0));
+            (lost, lost)
+        } else {
+            (
+                modified_hp_loss.min(creature.current_hp.max(0)),
+                modified_hp_loss,
+            )
+        };
+        creature.current_hp -= written;
         if creature.current_hp < 0 {
             creature.current_hp = 0;
         }
@@ -955,6 +1045,15 @@ fn apply_damage_with_final_impl(
                 hp_after: post_hp,
             },
         );
+    }
+    // v0.114.0 gives a pet's owner its own result for the block it lent
+    // (`blockRedirect`, CreatureCmd.cs:543-559), after the pet's in
+    // `AllResults()`: a history entry here (:340), its hooks in the tail.
+    // It shares the pet's `WasBlockBroken` / `WasFullyBlocked`.
+    let owner_block_fully_blocked = (pet_of_player && results_first)
+        .then_some(target_fully_blocked_arm && modified_hp_loss == 0);
+    if let Some(fully_blocked) = owner_block_fully_blocked {
+        record_owner_block_entry(state, dealer, blocked, fully_blocked);
     }
     // C# fires `Hook.AfterCurrentHpChanged(target, -UnblockedDamage)` for every
     // result before `AfterDamageGiven` and the `Kill` (CreatureCmd.cs:402-405),
@@ -1038,8 +1137,14 @@ fn apply_damage_with_final_impl(
     // block is now depleted (`<= 0`). Reused by the power-side
     // AfterBlockBroken dispatch below and the relic-side `after_damage_given`
     // bus (HandDrill) further down.
+    // v0.114.0 reads it in the dry run (`target.Block <= blocked && blocked >
+    // 0`, CreatureCmd.cs:557), before the hook and the strip.
     let was_block_broken = if blocked > 0 {
-        state.creatures[creature_idx].block <= 0
+        if results_first {
+            target_block_before <= blocked
+        } else {
+            state.creatures[creature_idx].block <= 0
+        }
     } else {
         false
     };
@@ -1146,6 +1251,8 @@ fn apply_damage_with_final_impl(
         was_fully_blocked,
         run_kill: just_died && !defer_death,
         dead_side,
+        owner_block_fully_blocked,
+        direct_kill: bypass_hp_loss_cap,
     };
     // C# `CreatureCmd.Damage` runs every target's HP loss first, then the
     // after-hit hooks per result (CreatureCmd.cs:394-430; v0.107.1 :359-408).
@@ -1173,7 +1280,17 @@ fn apply_damage_with_final_impl(
     // since `hp_loss` clamps to 0 — which Fisticuffs / Omnislice
     // (`block`/`splash = total_damage + overkill`) turned into an over-grant of
     // the full hit. Bead `sts2-rs-xch4i`.
-    let overkill = if just_died {
+    //
+    // From v0.114.0 both are the dry run's (`HpLossResult.killed`,
+    // `overkillAmount`, Creature.cs:458-473): against the HP before the hook,
+    // so stale when the hook changed it (an Inferno hit), while the death
+    // itself still follows the HP this hit wrote (`just_died`).
+    let killed = if results_first {
+        dry_run_hp > 0 && modified_hp_loss >= dry_run_hp
+    } else {
+        just_died
+    };
+    let overkill = if killed {
         (modified_hp_loss - hp_loss).max(0)
     } else {
         0
@@ -1187,8 +1304,9 @@ fn apply_damage_with_final_impl(
         total_damage: blocked.saturating_add(hp_loss),
         // C# `DamageResult.WasTargetKilled` (`Creature.cs:447`): `just_died`
         // is the same `CurrentHp > 0 && amount >= CurrentHp` predicate, read
-        // at the HP write, before any death interrupt revives the target.
-        was_target_killed: just_died,
+        // at the HP write, before any death interrupt revives the target
+        // (from v0.114.0 in the dry run, see `killed`).
+        was_target_killed: killed,
     }
 }
 
@@ -1212,6 +1330,102 @@ pub struct HitTail {
     /// tail (relic `AfterDeath`, the death power) is this hit's to run.
     run_kill: bool,
     dead_side: crate::Side,
+    /// v0.114.0, a hit on the player's pet: the owner's block-only result
+    /// follows the pet's (`Some(WasFullyBlocked)`).
+    owner_block_fully_blocked: Option<bool>,
+    /// A `CreatureCmd.Kill` (Doom, Judgement, a GasBomb's self-kill) rather
+    /// than a `CreatureCmd.Damage` result: none of the result loop's hooks
+    /// fire, only the kill (see [`apply_damage_direct_kill`]).
+    direct_kill: bool,
+}
+
+/// The history entry of a pet owner's v0.114.0 block-only result
+/// (`CombatHistory.DamageReceived`, CreatureCmd.cs:340): the event log row,
+/// and Emotion Chip's read of it (`!WasFullyBlocked`).
+fn record_owner_block_entry(
+    state: &mut CombatState,
+    dealer: CreatureRef,
+    blocked: i32,
+    fully_blocked: bool,
+) {
+    let recorded = state.relics.owns(crate::RelicKind::EmotionChip)
+        && !crate::combat_loop::combat_is_ending(state);
+    if crate::event_log::armed(state) {
+        let dealer_who = (!matches!(dealer, CreatureRef::Nobody))
+            .then(|| crate::event_log::LogCreature::of_dealer(state, dealer));
+        let hp = state.player.current_hp;
+        crate::event_log::record(
+            state,
+            crate::event_log::EventLogEntry::DamageReceived {
+                dealer: dealer_who,
+                receiver: crate::event_log::LogCreature::Player(state.player.character),
+                unblocked: 0,
+                blocked,
+                hp_before: hp,
+                hp_after: hp,
+            },
+        );
+    }
+    crate::relic_effects::emotion_chip::note_player_damage_entry(state, recorded, fully_blocked);
+}
+
+/// The hooks of a pet owner's v0.114.0 block-only result (CreatureCmd.cs:
+/// 398-431): `AfterBlockBroken`, `AfterDamageGiven`, `AfterDamageReceived`
+/// (Reflect among them) for the player, with no HP lost.
+fn owner_block_result_hooks(state: &mut CombatState, tail: &HitTail, fully_blocked: bool) {
+    let HitTail {
+        dealer,
+        props,
+        blocked,
+        was_block_broken,
+        ..
+    } = *tail;
+    if was_block_broken {
+        if let Some(broken) = state.player.creature_uid {
+            let breaker = dealer.to_creature_uid(state);
+            hooks::dispatch_after_block_broken(
+                state,
+                &hooks::AfterBlockBrokenCtx { broken, breaker },
+            );
+        }
+    }
+    let ctx = DamageCtx {
+        dealer,
+        target: CreatureRef::Player,
+        props,
+    };
+    hooks::dispatch_after_damage_given(state, &ctx, 0, blocked, fully_blocked);
+    if relic_channel_live(state, PlannedChannel::AfterDamageGiven) {
+        if let (Some(dealer_uid), Some(target_uid)) =
+            (dealer.to_creature_uid(state), state.player.creature_uid)
+        {
+            let dg_ctx = crate::relic_effects::DamageGivenCtx {
+                dealer: dealer_uid,
+                target: target_uid,
+                damage: blocked,
+                total_damage: blocked,
+                props,
+                // HandDrill never answers a player target.
+                was_block_broken: false,
+            };
+            let _ = crate::relic_effects::dispatch_after_damage_given(state, &dg_ctx);
+        }
+    }
+    // `ReflectPower.AfterDamageReceived` (ReflectPower.cs:21-24): a powered
+    // hit's blocked part goes back to the dealer, among the player's powers,
+    // as on the player's own results (`combat_loop::apply_damage_to_player`).
+    hooks::dispatch_after_damage_received_to_player(state, &ctx, 0, blocked);
+}
+
+/// The seated player or their Osty: the dealers whose `ValueProp.Move` hits
+/// come from the player's own card `AttackCommand`s.
+#[inline]
+fn dealer_is_player_or_pet(state: &CombatState, dealer: CreatureRef) -> bool {
+    match dealer {
+        CreatureRef::Player => true,
+        CreatureRef::Enemy(uid) => state.player.pet_uid == Some(uid),
+        CreatureRef::Ally(_) | CreatureRef::Nobody => false,
+    }
 }
 
 fn finish_hit_tail(state: &mut CombatState, tail: &HitTail) {
@@ -1229,6 +1443,29 @@ fn finish_hit_tail(state: &mut CombatState, tail: &HitTail) {
 
 fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
     let HitTail {
+        target,
+        run_kill,
+        dead_side,
+        direct_kill,
+        ..
+    } = *tail;
+    // C# `CreatureCmd.Kill` -> `KillWithoutCheckingWinCondition`
+    // (CreatureCmd.cs:711-769 v0.114.0, the same from v0.107.1) zeroes HP
+    // with `LoseHpInternal` and fires `AfterCurrentHpChanged`, `BeforeDeath`
+    // and `AfterDeath`, never the `Damage` result loop's `AfterBlockBroken` /
+    // `AfterDamageGiven` / `AfterDamageReceived`. So a doomed Illusion keeps
+    // its Slippery (`SlipperyPower.AfterDamageReceived` never decrements) and
+    // revives with it (act23 Dread Necrobinder:5008, v0.114.0).
+    if !direct_kill {
+        finish_hit_result_hooks(state, tail);
+    }
+    finish_hit_kill(state, target, run_kill, dead_side);
+}
+
+/// The `CreatureCmd.Damage` result-loop hooks of one hit (CreatureCmd.cs:
+/// 394-430): `AfterBlockBroken`, `AfterDamageGiven`, `AfterDamageReceived`.
+fn finish_hit_result_hooks(state: &mut CombatState, tail: &HitTail) {
+    let HitTail {
         dealer,
         target,
         props,
@@ -1238,8 +1475,8 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
         hp_loss,
         was_block_broken,
         was_fully_blocked,
-        run_kill,
-        dead_side,
+        owner_block_fully_blocked,
+        ..
     } = *tail;
     let target_ref = CreatureRef::Enemy(target);
     let ctx = DamageCtx {
@@ -1357,6 +1594,21 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
     // them (ReaperForm Doom -> SleightOfFlesh) is capped before this hit counts.
     hooks::tally_hardened_shell_damage(state, target_ref, hp_loss);
 
+    // v0.114.0: the pet owner's block-only result, after the pet's and before
+    // the `Kill` of the whole call.
+    if let Some(fully_blocked) = owner_block_fully_blocked {
+        owner_block_result_hooks(state, tail, fully_blocked);
+    }
+}
+
+/// The kill that follows a lethal hit's result hooks (or a direct
+/// `CreatureCmd.Kill`): the relic `AfterDeath` bus and the death power tail.
+fn finish_hit_kill(
+    state: &mut CombatState,
+    target: CreatureUid,
+    run_kill: bool,
+    dead_side: crate::Side,
+) {
     // Bead `sts2-rs-rmrzx`: relic-side `AfterDeath` bus. C# fires
     // `RelicModel.AfterDeath` from `CreatureCmd.Kill` (`CreatureCmd.cs:285`),
     // i.e. AFTER `AfterDamageGiven`/`AfterDamageReceived` for the lethal hit —
@@ -1391,6 +1643,25 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
     // put on the dying creature (Envenom's Poison, `EnvenomPower.cs:20-26`) is
     // still there to be stripped (the Waterfall Giant's revive, #830).
     if let Some(kind) = death_power_fired {
+        crate::enemy_death_effects::finish_kill(state, target, kind);
+    }
+}
+
+/// A second `CreatureCmd.Kill` on an enemy that is already dead. C#
+/// `KillWithoutCheckingWinCondition` has no `IsDead` guard (v0.111.0
+/// CreatureCmd.cs:515-560): at 0 HP it skips only the HP loss, then runs
+/// `BeforeDeath`, `ShouldDie` and the whole `AfterDeath` walk again. Only a
+/// pre-v0.113.0 GasBomb that Thorns killed during its own EXPLODE reaches
+/// this (GH #2070).
+pub fn rekill_dead_enemy(state: &mut CombatState, target: CreatureUid) {
+    if state.is_over || !state.enemy_uids.contains(&target) {
+        return;
+    }
+    let side = crate::Side::Enemy;
+    kill_before_death(state, target);
+    kill_after_death_powers(state, target, side);
+    kill_relic_after_death(state, target, side);
+    if let Some(kind) = kill_dying_enemy_after_death(state, target, side) {
         crate::enemy_death_effects::finish_kill(state, target, kind);
     }
 }
@@ -1753,6 +2024,16 @@ pub fn apply_damage_full_frac(
 ///
 /// Returns whether a stack was spent (the target owned a live Buffer).
 pub(crate) fn decrement_buffer_on_target(state: &mut CombatState, target: CreatureRef) -> bool {
+    let Some(pid) = buffer_on_target(state, target) else {
+        return false;
+    };
+    spend_buffer(state, pid);
+    true
+}
+
+/// The live Buffer power `target` owns, if any: the stack a hit reaching
+/// Buffer's stage would spend.
+fn buffer_on_target(state: &CombatState, target: CreatureRef) -> Option<std::num::NonZeroU32> {
     // Perf gate: this runs on every hit that reaches the modify-hp stage;
     // with no live Buffer power the candidate collect below is provably
     // empty, so skip the arena walk entirely.
@@ -1761,7 +2042,7 @@ pub(crate) fn decrement_buffer_on_target(state: &mut CombatState, target: Creatu
         .present_kinds()
         .contains(crate::PowerKind::Buffer)
     {
-        return false;
+        return None;
     }
     // Collect candidate Buffer power ids first to avoid borrowing
     // `state.powers` across the `owner_of_listener` resolution.
@@ -1771,12 +2052,17 @@ pub(crate) fn decrement_buffer_on_target(state: &mut CombatState, target: Creatu
         .filter(|p| p.kind == crate::PowerKind::Buffer && p.amount > 0)
         .map(|p| p.id)
         .collect();
-    let Some(pid) = candidates.into_iter().find(|&pid| {
+    candidates.into_iter().find(|&pid| {
         hooks::owner_of_listener(state, hooks::ListenerRef::Power(crate::PowerUid(pid)))
             == Some(target)
-    }) else {
-        return false;
-    };
+    })
+}
+
+/// `PowerCmd.Decrement(buffer)` (`BufferPower.AfterModifyingHpLostAfterOsty`):
+/// one stack off, the power gone at 0. A Buffer already removed meanwhile (a
+/// v0.114.0 hit whose dry run claimed it before a nested hit spent it) is
+/// left alone.
+pub(crate) fn spend_buffer(state: &mut CombatState, pid: std::num::NonZeroU32) {
     let mut remove = false;
     if let Some(p) = state.powers.get_mut_by_id(pid) {
         p.amount -= 1;
@@ -1789,7 +2075,37 @@ pub(crate) fn decrement_buffer_on_target(state: &mut CombatState, target: Creatu
             c.powers.retain(|u| u.0 != pid);
         }
     }
-    true
+}
+
+/// v0.114.0 [`hp_lost_after_osty_buffer`] as a dry run (`GetDamageResults`,
+/// CreatureCmd.cs:530-552): the amount, and the Buffer stack it claims, which
+/// the caller spends with [`spend_buffer`] once the hit applies
+/// (`ApplyDamageResults` → `AfterModifyingHpLostAfterOsty`, :605-608).
+pub(crate) fn hp_lost_after_osty_dry(
+    state: &CombatState,
+    target: CreatureRef,
+    dealer: CreatureRef,
+    props: ValueProps,
+    amount: i32,
+    buffer: bool,
+) -> (i32, Option<std::num::NonZeroU32>) {
+    let mut amount = amount;
+    if amount > 0 && relic_channel_live(state, PlannedChannel::ModifyHpLost) {
+        if let Some(target_uid) = target.to_creature_uid(state) {
+            let ml_ctx = crate::relic_effects::ModifyHpLostCtx {
+                target: target_uid,
+                dealer: dealer.to_creature_uid(state),
+                props,
+            };
+            amount = crate::relic_effects::dispatch_modify_hp_lost(state, &ml_ctx, amount);
+        }
+    }
+    if buffer && amount > 0 {
+        if let Some(pid) = buffer_on_target(state, target) {
+            return (0, Some(pid));
+        }
+    }
+    (amount, None)
 }
 
 /// The `AfterOsty` stages of C# `Hook.ModifyHpLost` (Hook.cs:1886-1905
@@ -1913,6 +2229,32 @@ pub(crate) fn flash_intangible_on_target(state: &mut CombatState, target: Creatu
 /// post-pipeline flash site serves both powers identically.
 pub(crate) fn flash_hardened_shell_on_target(state: &mut CombatState, target: CreatureRef) {
     flash_hp_lost_cap_power_on_target(state, target, crate::PowerKind::HardenedShell);
+}
+
+/// v0.114.0 HardToKill caps HP lost (`ModifyHpLostBeforeOstyLate`), and
+/// `Hook.ModifyHpLost` (Hook.cs:1936-1960) lists it as a modifier, so it
+/// flashes (`AfterModifyingHpLostBeforeOsty`), only when the cap lowered the
+/// amount: the hit got more than `Amount` past Block. Before v0.114.0 it
+/// capped damage and flashed from [`flash_damage_amount_modifiers`].
+fn flash_hard_to_kill_on_hp_lost(state: &mut CombatState, target: CreatureRef, unblocked: i32) {
+    if state.game_version < crate::GameVersion::V0_114_0
+        || !crate::event_log::armed(state)
+        || !state
+            .powers
+            .present_kinds()
+            .contains(crate::PowerKind::HardToKill)
+    {
+        return;
+    }
+    let binds = state.powers.iter().any(|p| {
+        p.kind == crate::PowerKind::HardToKill
+            && unblocked > p.amount
+            && hooks::owner_of_listener(state, hooks::ListenerRef::Power(crate::PowerUid(p.id)))
+                == Some(target)
+    });
+    if binds {
+        flash_hp_lost_cap_power_on_target_armed(state, target, crate::PowerKind::HardToKill);
+    }
 }
 
 #[inline]

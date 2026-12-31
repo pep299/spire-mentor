@@ -90,8 +90,9 @@ fn blades(state: &CombatState) -> Vec<sts2_core::CardUid> {
 }
 
 /// A retained blade first in hand, Furnace 10 then Entropy 1, and `drawn`
-/// Strikes in the draw pile. Runs the turn start.
-fn turn_start(
+/// Strikes in the draw pile. Runs the turn start up to Entropy's pick, if it
+/// opens one.
+fn open_turn_start(
     version: GameVersion,
     drawn: usize,
     interactive: bool,
@@ -109,8 +110,76 @@ fn turn_start(
     state.phase = CombatPhase::PlayerTurnStart;
     state.round = 2;
     let _ = sts2_core::combat_loop::start_player_turn(&mut state);
+    (state, blade)
+}
+
+/// [`open_turn_start`], answering Entropy's pick (if any) with option 0, the
+/// blade: the stand-in's choice.
+fn turn_start(
+    version: GameVersion,
+    drawn: usize,
+    interactive: bool,
+) -> (CombatState, sts2_core::CardUid) {
+    let (mut state, blade) = open_turn_start(version, drawn, interactive);
+    if state.pending_choice.is_some() {
+        let r = sts2_core::apply(
+            &mut state,
+            sts2_core::Action::ResolveChoice {
+                selection: SmallVec::from_slice(&[0]),
+            },
+        );
+        assert_eq!(r, sts2_core::StepResult::Advanced);
+    }
     assert!(state.pending_choice.is_none(), "{:?}", state.pending_choice);
     (state, blade)
+}
+
+/// GH #1609: with a hand larger than its amount, Entropy asks which card to
+/// transform (EntropyPower.cs:26-31, `FromHand(prefs(Transform, Amount))`),
+/// AFTER Furnace's forge (the screen pauses the setup), and transforms the
+/// card picked, not the first one.
+#[test]
+fn entropy_transforms_the_card_the_player_picks() {
+    let (mut state, blade) = open_turn_start(GameVersion::V0_111_0, 5, true);
+    let pc = state.pending_choice.as_ref().expect("Entropy asks");
+    assert_eq!(
+        pc.kind,
+        sts2_core::ChoiceKind::TransformInHandToMinionSacrifice
+    );
+    assert_eq!(
+        pc.post_effect,
+        Some(sts2_core::PostChoiceEffect::TransformToRandom)
+    );
+    assert_eq!((pc.min_select, pc.max_select, pc.can_skip), (1, 1, false));
+    let hand_before = state.player.hand.clone();
+    assert_eq!(hand_before.len(), 6);
+    let offered: Vec<_> = pc.options.iter().map(|o| o.card_uid.unwrap()).collect();
+    assert_eq!(
+        offered,
+        hand_before.to_vec(),
+        "the whole hand, in hand order"
+    );
+    // The screen is open: Furnace has already forged onto the held blade.
+    assert_eq!(state.cards[blade.0.get() as usize - 1].base_damage, 20);
+
+    let r = sts2_core::apply(
+        &mut state,
+        sts2_core::Action::ResolveChoice {
+            selection: SmallVec::from_slice(&[3]),
+        },
+    );
+    assert_eq!(r, sts2_core::StepResult::Advanced);
+    assert!(state.pending_choice.is_none());
+    assert_eq!(state.phase, CombatPhase::PlayerPlayPhase);
+    assert_eq!(state.player.hand.len(), 6);
+    for (i, (&before, &now)) in hand_before.iter().zip(&state.player.hand).enumerate() {
+        if i == 3 {
+            assert_ne!(before, now, "the picked Strike was transformed");
+        } else {
+            assert_eq!(before, now, "slot {i} untouched");
+        }
+    }
+    assert_eq!(blades(&state), vec![blade], "the blade kept, no fresh one");
 }
 
 fn furnace_forges_before_entropy_transforms(version: GameVersion) {
@@ -169,4 +238,33 @@ fn entropy_auto_take_transforms_before_furnace() {
 fn parity_mode_entropy_transforms_before_furnace() {
     let (state, blade) = turn_start(GameVersion::V0_111_0, 5, false);
     assert_transform_then_fresh_blade(&state, blade, 7);
+}
+
+/// GH #2146: `FromHand` lists the hand after the pause returns
+/// (`CardSelectCmd.cs:833-839`), so a card the side walk puts in hand is on
+/// Entropy's screen. With no blade held, Furnace forges a fresh one into the
+/// hand during `AfterSideTurnStart` (as Crossbow adds its Attack); the
+/// screen offers it last, as the game does.
+#[test]
+fn entropy_offers_the_card_the_side_walk_adds() {
+    for version in [GameVersion::V0_111_0, GameVersion::V0_113_0] {
+        let mut state = fresh(version);
+        state.interactive_turn_start_picks = true;
+        for _ in 0..5 {
+            let uid = new_card(&mut state, CardId::StrikeRegent);
+            state.player.draw.push(uid);
+        }
+        add_player_power(&mut state, 40, PowerKind::Furnace, 10);
+        add_player_power(&mut state, 41, PowerKind::Entropy, 1);
+        state.phase = CombatPhase::PlayerTurnStart;
+        state.round = 2;
+        let _ = sts2_core::combat_loop::start_player_turn(&mut state);
+        let pc = state.pending_choice.as_ref().expect("Entropy asks");
+        let offered: Vec<_> = pc.options.iter().map(|o| o.card_uid.unwrap()).collect();
+        assert_eq!(offered, state.player.hand.to_vec(), "{version:?}");
+        let blade = blades(&state);
+        assert_eq!(blade.len(), 1, "{version:?}: Furnace forged a blade");
+        assert_eq!(offered.last(), Some(&blade[0]), "{version:?}");
+        assert_eq!((pc.min_select, pc.max_select), (1, 1));
+    }
 }

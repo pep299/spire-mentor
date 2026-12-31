@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the game DLLs into lib/<version>/, IL-patch sts2.dll, and build the C# harness.
+"""Stage the game DLLs into lib/<version>/ and build the C# harness.
 
 The .NET half of ``setup.sh``, in Python so it runs the same on Windows
 (PowerShell or Git Bash), Linux and macOS. ``setup.sh`` and the monorepo's
@@ -20,9 +20,10 @@ holding the pck: the Windows build keeps some DLLs outside the data dir).
 ``0Harmony.dll``, if the install has none, is fetched from NuGet (Lib.Harmony,
 MIT; ``STS2_HARMONY_VERSION`` overrides the pinned 2.4.1).
 
-Without GAME_DATA_DIR and with a vendored, pre-patched ``lib/<version>/sts2.dll``
-(the private repo's git-lfs copy), the copy and patch steps are skipped and only
-the harness is built. Stdlib only. ``DOTNET`` overrides the dotnet binary.
+Without GAME_DATA_DIR and with a vendored ``lib/<version>/sts2.dll`` (the private
+repo's git-lfs copy), the copy is skipped and only the harness is built. The DLLs
+are the game's own, unmodified: the host changes the game only at run time, with
+Harmony. Stdlib only. ``DOTNET`` overrides the dotnet binary.
 """
 
 from __future__ import annotations
@@ -38,7 +39,6 @@ from pathlib import Path
 
 PYCLI = Path(__file__).resolve().parent.parent
 LIB_ROOT = PYCLI / "lib"
-PATCHER = PYCLI / "tools" / "IlPatcher" / "IlPatcher.csproj"
 HARNESS = PYCLI / "src" / "Sts2Headless" / "Sts2Headless.csproj"
 
 # Mirrors sts2_client.DEFAULT_GAME_VERSION / LEGACY_GAME_VERSION /
@@ -47,7 +47,7 @@ HARNESS = PYCLI / "src" / "Sts2Headless" / "Sts2Headless.csproj"
 DEFAULT_VERSION = "v0.111.0"
 # The build whose DLLs pre-#789 checkouts keep flat in lib/.
 LEGACY_VERSION = "v0.107.1"
-SUPPORTED_VERSIONS = ("v0.107.1", "v0.111.0", "v0.113.0")
+SUPPORTED_VERSIONS = ("v0.107.1", "v0.111.0", "v0.113.0", "v0.114.0", "v0.115.0")
 
 # Files the C# harness links against or loads at run time.
 GAME_DLLS = [
@@ -68,6 +68,8 @@ EXTRA_DLLS: dict[str, list[str]] = {
     # sts2.dll v0.111.0 references Sentry.Godot (the Godot Sentry integration).
     "v0.111.0": ["Sentry.Godot.dll"],
     "v0.113.0": ["Sentry.Godot.dll"],
+    "v0.114.0": ["Sentry.Godot.dll"],
+    "v0.115.0": ["Sentry.Godot.dll"],
 }
 
 
@@ -182,12 +184,6 @@ def copy_dlls(data_dir: Path, install_root: Path | None, dotnet: str, version: s
             fetch_harmony(dotnet, lib)
         else:
             print(f"  !! {name} not found under {', '.join(map(str, roots))} (the build may fail)")
-    # Back up the pristine sts2.dll. A re-stage overwrites the backup, because
-    # the copy above just replaced sts2.dll with an unpatched one: keeping an
-    # older backup would let a different build's assembly masquerade as this
-    # one's original.
-    shutil.copy2(lib / "sts2.dll", lib / "sts2.dll.original")
-    print("  ok backed up sts2.dll.original")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -210,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         help="stage the install even though its release_info.json names another build",
     )
     parser.add_argument(
-        "--no-build", action="store_true", help="stage + patch only; skip the harness build"
+        "--no-build", action="store_true", help="stage only; skip the harness build"
     )
     args = parser.parse_args(argv)
     version = normalize_version(args.version)
@@ -229,12 +225,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(f"Game data: {data_dir}  (build {found or 'unknown'} -> lib/{version}/)")
         copy_dlls(data_dir, install_root, dotnet, version)
-        print("Applying IL patches to sts2.dll ...")
-        run([dotnet, "run", "--project", str(PATCHER), "--", str(lib / "sts2.dll")])
     elif (lib / "sts2.dll").is_file():
-        print(
-            f"No game data dir given - using the vendored lib/{version}/ DLLs (already IL-patched)."
-        )
+        print(f"No game data dir given - using the vendored lib/{version}/ DLLs.")
     elif version == LEGACY_VERSION and (LIB_ROOT / "sts2.dll").is_file():
         print(
             f"No game data dir given - using the LEGACY flat lib/ DLLs; move them to lib/{version}/ "

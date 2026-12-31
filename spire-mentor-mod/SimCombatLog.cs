@@ -26,6 +26,7 @@ using System.Text.RegularExpressions;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Combat.History;
 using MegaCrit.Sts2.Core.Combat.History.Entries;
+using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.ValueProps;
@@ -289,9 +290,15 @@ internal static class SimCombatLog
             var history = CombatManager.Instance!.History;
             var finished = history.CardPlaysFinished
                 .Where(f => f.CardPlay != null).Select(f => f.CardPlay).ToHashSet();
-            return history.Entries.OfType<BlockGainedEntry>().Count(e =>
+            var gains = history.Entries.OfType<BlockGainedEntry>().Where(e =>
                 e.HappenedThisTurn(state) && e.CardPlay != null && finished.Contains(e.CardPlay)
                 && e.CardPlay.Card?.Owner?.Creature == creature && e.Props.IsCardOrMonsterMove());
+            // From v0.114.0 on, UnmovablePower counts the earlier card PLAYS
+            // that gained block (`DistinctBy(e => e.CardPlay)`), not the
+            // gains, and the engine reads this count the same way there.
+            return GameVersionFormat.AtLeast(SimGameVersion.Wire, "v0.114.0")
+                ? gains.DistinctBy(e => e.CardPlay).Count()
+                : gains.Count();
         }
         catch (Exception)
         {
@@ -366,6 +373,57 @@ internal static class SimCombatLog
             }
             return CombatManager.Instance.History.Entries.OfType<CardGeneratedEntry>()
                 .Count(e => e.Creator != null && e.Creator.Creature == creature);
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// The owner's Shivs finished this turn, counted as C# PhantomBladesPower
+    /// counts them (`PhantomBladesPower.cs:65`: `CardPlaysFinished` this turn,
+    /// tagged `CardTag.Shiv`). It gives only the turn's first Shiv its bonus,
+    /// so a rebuilt board without the count pays it again. On the board as
+    /// `shivs_played_this_turn`. 0 on any error.
+    /// </summary>
+    internal static int ShivsPlayedThisTurn(CombatState? combatState, Creature? creature)
+    {
+        try
+        {
+            if (combatState == null || creature == null || CombatManager.Instance == null)
+            {
+                return 0;
+            }
+            return CombatManager.Instance.History.CardPlaysFinished
+                .Count(f => f.HappenedThisTurn(combatState)
+                    && f.CardPlay?.Card?.Owner?.Creature == creature
+                    && f.CardPlay.Card.Tags.Contains(CardTag.Shiv));
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// The card plays of <paramref name="creature"/>'s player that finished
+    /// this combat: C# `GoldAxe`'s multiplier (`CardPlaysFinished`), which
+    /// Thrash folds too. Whispering Earring's turn-1 auto-plays finish before
+    /// the first screen, so a rebuilt fight otherwise misses them. On the
+    /// board as `card_plays_finished_this_combat`, the host's key. 0 on any
+    /// error.
+    /// </summary>
+    internal static int CardPlaysFinishedThisCombat(Creature? creature)
+    {
+        try
+        {
+            if (creature == null || CombatManager.Instance?.DebugOnlyGetState() == null)
+            {
+                return 0;
+            }
+            return CombatManager.Instance.History.CardPlaysFinished
+                .Count(f => f.CardPlay?.Card?.Owner?.Creature == creature);
         }
         catch (Exception)
         {

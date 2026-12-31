@@ -555,6 +555,12 @@ def to_bridge_card_reward(state: dict[str, Any], character: str) -> dict[str, An
     out = _envelope(state, "card_reward", character)
     out["cards"] = [_bridge_offer_card(c) for c in (state.get("cards") or [])]
     out["can_skip"] = bool(state.get("can_skip"))
+    # Pael's Wing's Sacrifice (and any other alternative button), so the
+    # advisor can press it (GH #1908).
+    out["alternatives"] = [
+        {"index": int(a.get("index", i)), "id": a.get("id")}
+        for i, a in enumerate(state.get("alternatives") or [])
+    ]
     return out
 
 
@@ -940,7 +946,7 @@ def pick_combat_action_headless(
         if card is None or not card.get("can_play", False):
             continue
         args = {"card_index": si}
-        if tag.target_index is not None:
+        if tag.target_index is not None and _takes_target(card):
             args["target_index"] = _dll_target(tag.target_index)
         cmd = {"action": "play_card", "args": args}
         if not _allowed(cmd):
@@ -964,6 +970,116 @@ def pick_combat_action_headless(
             },
         )
     return {"action": "end_turn", "args": {}}, None, {"action": "end_turn"}
+
+
+_PILES = {"hand": "hand", "draw": "draw_pile", "discard": "discard_pile", "exhaust": "exhaust_pile"}
+
+
+def _locate_options(
+    fight: dict[str, Any], kind: str, options: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """The options with ``pile``/``index`` locators found on ``fight``'s piles.
+
+    Each option takes the first unclaimed card of its ``(id, upgraded)``,
+    searching first the pile the choice kind names (``*_from_draw*`` the draw
+    pile, ``*_discard*`` the discard pile, ``*_exhaust*`` the exhaust pile, else
+    the hand). None when an option is in no pile.
+    """
+    deck = fight.get("deck") or {}
+    first = next((p for p in ("draw", "discard", "exhaust") if p in kind), "hand")
+    order = [first, *(p for p in _PILES if p != first)]
+    taken: set[tuple[str, int]] = set()
+    out = []
+    for o in options:
+        hit = None
+        for pile in order:
+            for i, c in enumerate(deck.get(_PILES[pile]) or []):
+                if (pile, i) in taken:
+                    continue
+                if c.get("id") == o["id"] and bool(c.get("upgraded")) == bool(o.get("upgraded")):
+                    hit = (pile, i)
+                    break
+            if hit:
+                break
+        if hit is None:
+            return None
+        taken.add(hit)
+        out.append({**o, "pile": hit[0], "index": hit[1]})
+    return out
+
+
+def _scratch_choice_picks(
+    wire: dict[str, Any],
+    kind: Any,
+    options: list[dict[str, Any]],
+    arity: tuple[int, int, bool],
+    state: dict[str, Any],
+    mirror: CombatMirror,
+    cfg: RecommendConfig,
+    instinct_pick: Callable[[Any, int], list[int] | None] | None,
+) -> list[int] | None:
+    """Picks for a screen the mirror could not take, off a throwaway fight.
+
+    Under dice the mirror cannot see (Spire Bench, GH #2125) its piles are
+    its own guesses, so the world's options are often not where it dealt
+    them and the injection drops the mirror. Answering with the minimum
+    legal selection then hands index 0 to every such pick: Seeking Edge,
+    Gather Light, every draw-pile choice. A scratch fight seeded from the
+    world's board holds the options where the world has them; the student
+    (or the search) picks there. The scratch is discarded: the real mirror
+    stays dropped and reseeds from the post-choice board, as before.
+
+    Returns None when the scratch fight cannot take the screen either.
+    """
+    min_select, max_select, can_skip = arity
+    try:
+        scratch = CombatMirror(
+            mirror.cfg,
+            policy=MirrorPolicy.OBSERVE,
+            label="scratch-choice",
+            log_path=os.devnull,
+            turn_start_picks=True,
+        )
+        scratch.reconcile(wire)
+        if not sts2_rs.choice_kind_is_generative(str(kind)):
+            located = _locate_options(sts2_rs.state_to_dict(scratch.state), str(kind), options)
+            if located is None:
+                return None
+            options = located
+        scratch.inject_choice(
+            kind,
+            options,
+            min_select,
+            max_select,
+            can_skip=can_skip,
+            origin={
+                "prompt_key": state.get("prompt_key"),
+                "source": state.get("source"),
+                "source_model": state.get("source_model"),
+            },
+        )
+        if not scratch.alive:
+            return None
+        n = len(options)
+        picks = instinct_pick(scratch.state, max_select) if instinct_pick is not None else None
+        if picks is not None:
+            picks = list(dict.fromkeys(p for p in picks if 0 <= p < n))[:max_select]
+            if len(picks) < min_select:
+                picks = None
+        if picks is None:
+            picks = scratch.search_choice_picks(
+                cfg,
+                hand=wire["deck"]["hand"],
+                n_options=n,
+                min_select=min_select,
+                max_select=max_select,
+            )
+    except Exception as exc:  # a scratch that fails changes nothing
+        logger.warning("scratch choice: %s", exc)
+        return None
+    if not picks and min_select > 0:
+        return None
+    return list(picks or [])
 
 
 def pick_card_select_mirrored(
@@ -1097,6 +1213,23 @@ def pick_card_select_mirrored(
         # from a legitimate skip, and would answer it with
         # `advance_through_choice([])` against a mirror that has no choice
         # open — a second, spurious divergence stacked on the real one.
+        picks = _scratch_choice_picks(
+            wire,
+            kind,
+            options,
+            (min_select, max_select, can_skip),
+            state,
+            mirror,
+            run_cfg,
+            instinct_pick,
+        )
+        if picks is not None:
+            if not picks:
+                return {"action": "skip_select", "args": {}}, None
+            return (
+                {"action": "select_cards", "args": {"indices": ",".join(str(i) for i in picks)}},
+                None,
+            )
         picks = list(range(min_select))
         if not picks:
             return {"action": "skip_select", "args": {}}, None
@@ -1163,6 +1296,21 @@ def _shadow_act_args(command: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 def _mirror_encounter(mirror: CombatMirror) -> list[dict[str, Any]]:
     """The mirror's encounter in its own slot order (corpses kept in place)."""
     return sts2_rs.state_to_dict(mirror.state).get("encounter") or []
+
+
+def _takes_target(card: dict[str, Any]) -> bool:
+    """Whether the host takes a ``target_index`` for playing ``card``.
+
+    Only ``AnyEnemy`` cards choose a target (RunSimulator.cs ``needsTarget``).
+    The engine can still rank a play with a target for a card the game made
+    untargeted: Seeking Edge turns Sovereign Blade into ``AllEnemies``, and a
+    targeted Blade is ``illegal_action`` on the referee (the plain host just
+    ignored the target), which lost the run once ``proceed`` could not move
+    the referee past the refusal either. A wire without ``target_type`` keeps
+    the target, as before.
+    """
+    tt = card.get("target_type")
+    return tt is None or tt == "AnyEnemy"
 
 
 def _shadow_target_to_dll(encounter: list[dict[str, Any]], native_target: int) -> int:
@@ -1270,7 +1418,7 @@ def pick_combat_action_from_shadow(
         if not card.get("can_play", False):
             continue
         args = {"card_index": int(card.get("index", k))}
-        if act.get("target_index") is not None:
+        if act.get("target_index") is not None and _takes_target(card):
             args["target_index"] = _shadow_target_to_dll(encounter, int(act["target_index"]))
         cmd = {"action": "play_card", "args": args}
         if not _allowed(cmd):
@@ -1290,6 +1438,27 @@ def _fresh_bridge_map(game: Any) -> dict[str, Any] | None:
         return _bridge_map(game.get_map())
     except Exception:
         return None
+
+
+def reconcile_for_a_turn(mirror: CombatMirror, wire: dict[str, Any]) -> None:
+    """Reconcile the mirror at a COMBAT_TURN decision, dropping a stale park.
+
+    The world is asking for a combat action, so it shows no selection, and a
+    mirror still parked on one stands on a board the world has left. Mayhem
+    auto-plays the top of a draw pile whose order the referee hides, so the
+    mirror's sampled order can auto-play Havoc into Headbutt and park on
+    Headbutt's select while the world drew something else; the reshuffle on
+    the way hides the piles from the parked verify, so the park survived
+    every reconcile, Instinct refused each turn ("the rebuilt run stands at
+    COMBAT_CHOICE") and the fallback forfeited the episode (Spire Bench
+    SB-instinct-000176). The advisor drops the same park for the same reason
+    (``advise_combat.rs``); a rebuild from the world loses this fight's
+    carried counters, a kept park loses the run.
+    """
+    mirror.reconcile(wire)
+    if mirror.alive and mirror.state.pending_choice() is not None:
+        mirror.drop("parked on a selection the world has finished")
+        mirror.reconcile(wire)
 
 
 def _pick_combat_instinct(
@@ -1319,7 +1488,7 @@ def _pick_combat_instinct(
         )
         if not mirror.alive:
             instinct.fight_started(state)
-        mirror.reconcile(wire)
+        reconcile_for_a_turn(mirror, wire)
         instinct.enemies_renamed(mirror.take_enemy_remap())
         cs = mirror.state
     except MirrorDivergence:
@@ -1356,7 +1525,7 @@ def _pick_combat_instinct(
             if card is None or not card.get("can_play", False):
                 continue
             args = {"card_index": stable}
-            if target is not None:
+            if target is not None and _takes_target(card):
                 args["target_index"] = _shadow_target_to_dll(slots, int(target))
             cmd = {"action": "play_card", "args": args}
             engine = {"action": "play", "card_index": i, "target_index": target}
@@ -1390,6 +1559,11 @@ def _bridge_answer_to_command(
     if msg_type == "card_reward":
         if kind == "skip":
             return {"action": "skip_card_reward", "args": {}}
+        if kind == "alternative":
+            return {
+                "action": "card_reward_alternative",
+                "args": {"alternative_index": int(answer.get("index", 0))},
+            }
         return {"action": "select_card_reward", "args": {"card_index": int(answer.get("index", 0))}}
     if msg_type == "card_select":
         if kind == "cancel" or kind == "skip":
@@ -1475,6 +1649,8 @@ def play_one_headless_session(
     act: int | None = None
     error: str | None = None
     session: dict[str, Any] = {}
+    # The card reward the bench's reward-screen answer opened (GH #2089).
+    reward_memo: dict[str, Any] = {}
     current_room_type: str | None = None
     full_map: dict[str, Any] | None = None
     won = False
@@ -1586,6 +1762,8 @@ def play_one_headless_session(
                 )
                 break
             decision = state.get("decision") or state.get("type")
+            if decision not in ("rewards", "card_reward"):
+                reward_memo.clear()
             if instinct is not None:
                 # Every screen, asked of the student or not: its room and
                 # HP stand behind the next ones (GH #1704, #1705).
@@ -1824,7 +2002,7 @@ def play_one_headless_session(
                 from bench_agents.referee_game import host_answer
 
                 refused = {(0, c) for c in banned_for_state.get(state_key, set())}
-                command = host_answer(state, 0, refused) or {"action": "proceed"}
+                command = host_answer(state, 0, refused, reward_memo) or {"action": "proceed"}
                 command.setdefault("args", {})
             elif decision == "crystal_sphere":
                 # Only an interactive host shows the minigame (referee mode,
@@ -1900,6 +2078,8 @@ def play_one_headless_session(
                         run_config_seed=seed,
                         session=session,
                     )
+                    if instinct is not None:
+                        instinct.fallback_answered(bridge_state, answer)
                 msg_type = bridge_state["type"]
                 command = _bridge_answer_to_command(msg_type, answer, state, shop_commands)
                 if answer.get("annotations"):

@@ -316,8 +316,21 @@ def mask_rejectable(rm: Any, phase: str, actions: list[dict]) -> list[dict]:
     if getattr(rm, "deck_select_cancelable", False):
         # GH #1790: Smith's and Cook's select are cancelable on a
         # `deck_select_screens` run; the cancel leaves the campfire as it was,
-        # so the student is never offered it (no kind names it).
+        # so the student is never offered it (no kind names it). Likewise a
+        # card removal taken off the reward screen (GH #2087): the student
+        # declines it with `skip_reward` / `proceed_rewards` instead.
         masked = [a for a in actions if a.get("action") != "confirm_deck_selection"]
+        return masked or actions
+    if phase == "event" and getattr(rm, "offer_lethal_event_options", False):
+        # A run that shows a human the event options that would kill them
+        # (the workbench) still hides them from the policy, as every agent-mode
+        # run does. A surviving option always remains.
+        withheld = set(rm.agent_withheld_event_options())
+        masked = [
+            a
+            for a in actions
+            if not (a.get("action") == "event_choice" and a.get("idx") in withheld)
+        ]
         return masked or actions
     if phase != "shop":
         return actions

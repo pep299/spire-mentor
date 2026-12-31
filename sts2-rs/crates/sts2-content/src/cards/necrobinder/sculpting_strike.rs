@@ -56,12 +56,24 @@ pub(crate) fn play_sculpting_strike(
             })
         })
         .collect();
+    // v0.115.0 (SculptingStrike.cs:20-47): the count is a `CardsVar(1)` that
+    // the upgrade raises to 2, and every picked card turns Ethereal.
+    //
+    // [decompiled C# omitted — see the cited path]
+    let count: usize =
+        if state.game_version >= sts2_core::GameVersion::V0_115_0 && current_card_upgraded(state) {
+            2
+        } else {
+            1
+        };
     match candidates.as_slice() {
         [] => {}
-        &[uid] => {
-            let idx = uid.0.get() as usize - 1;
-            if let Some(card) = state.cards.get_mut(idx) {
-                card_effects::apply_ethereal_keyword(card);
+        few if few.len() <= count => {
+            for &uid in few {
+                let idx = uid.0.get() as usize - 1;
+                if let Some(card) = state.cards.get_mut(idx) {
+                    card_effects::apply_ethereal_keyword(card);
+                }
             }
         }
         _ => {
@@ -81,8 +93,8 @@ pub(crate) fn play_sculpting_strike(
             state.request_card_choice(
                 sts2_core::ChoiceKind::ApplyEtherealInHand,
                 options,
-                1,
-                1,
+                count as u8,
+                count as u8,
                 false,
             );
         }

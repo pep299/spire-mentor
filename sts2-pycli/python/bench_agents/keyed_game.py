@@ -25,7 +25,10 @@ from bench_agents.referee_game import host_answer
 
 
 class KeyedLocalGame:
-    def __init__(self, season_key: bytes, agent_id: str, episode_no: int) -> None:
+    def __init__(
+        self, season_key: bytes, agent_id: str, episode_no: int, game_mode: str = "standard"
+    ) -> None:
+        self.game_mode = game_mode
         os.environ["STS2_KEYED_RNG"] = "1"
         self.game = Game()
         self.proc = self.game.proc
@@ -34,6 +37,7 @@ class KeyedLocalGame:
         self.episode_id = self.label
         self._seq = 0
         self._refused: set[tuple[int, str]] = set()
+        self._reward_memo: dict[str, Any] = {}
         # Called with each screen the bench answers itself (GH #1704).
         self.on_auto: Callable[[dict[str, Any]], None] | None = None
 
@@ -46,6 +50,7 @@ class KeyedLocalGame:
             act1="roll",
             interactive_potion_swap=True,
             rng_key=self.key,
+            game_mode=None if self.game_mode == "standard" else self.game_mode,
         )
         return self._settle(state)
 
@@ -73,7 +78,7 @@ class KeyedLocalGame:
     def _settle(self, state: dict[str, Any]) -> dict[str, Any]:
         for _ in range(200):
             self._seq += 1
-            auto = host_answer(state, self._seq, self._refused)
+            auto = host_answer(state, self._seq, self._refused, self._reward_memo)
             if auto is None:
                 return state
             if self.on_auto is not None:

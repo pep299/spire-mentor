@@ -122,6 +122,22 @@ impl From<TokRow> for crate::net::PolicyRow {
     }
 }
 
+impl From<TokRow> for crate::net::ValueRow {
+    /// The arrays the value forward reads: the policy's and the PRIV tokens
+    /// (empty unless the row was encoded with `priv_`).
+    fn from(mut r: TokRow) -> Self {
+        Self {
+            pcat: std::mem::take(&mut r.pcat),
+            pcont: std::mem::take(&mut r.pcont),
+            psec: std::mem::take(&mut r.psec),
+            ppool_tok: std::mem::take(&mut r.ppool_tok),
+            ppool_vid: std::mem::take(&mut r.ppool_vid),
+            ppool_w: std::mem::take(&mut r.ppool_w),
+            policy: r.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Static {
     key: (u8, i32),
@@ -2383,7 +2399,31 @@ fn dump_row(d: &Decision, row: &TokRow) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(f, "{line}");
+        // One write per row: `Value`'s Display writes token by token, and
+        // an unbuffered File turned that into ~22k syscalls a row.
+        let _ = f.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// Debug: with `STS2_E2E_ROW_DUMP=<path>`, append the net's greedy class for
+/// the row just dumped (`{"pick": class, "n_cls": classes}`), so a diff of
+/// two runs can tell a difference the net acted on from one it did not.
+pub(crate) fn dump_pick(pick: usize, n_cls: usize) {
+    use std::io::Write as _;
+    if DUMP_MUTED.with(std::cell::Cell::get) {
+        return;
+    }
+    let Some(path) = std::env::var_os("STS2_E2E_ROW_DUMP") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(
+            format!("{}\n", serde_json::json!({"pick": pick, "n_cls": n_cls})).as_bytes(),
+        );
     }
 }
 

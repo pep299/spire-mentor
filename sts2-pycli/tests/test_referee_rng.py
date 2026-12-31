@@ -78,6 +78,11 @@ def test_the_same_key_and_actions_reproduce_the_game_and_another_key_does_not():
     assert first["draws"] > 0
     # Every field the host sent in this run was classified as public or hidden.
     assert first["unclassified_fields"] == []
+    # And the rest of the view contract held: types, required fields, and no
+    # value that was only in a text (tests/test_view_contract.py).
+    assert first["mistyped_fields"] == []
+    assert first["missing_fields"] == []
+    assert first["text_only_vars"] == []
 
     again = _play(KEY, actions=first["actions"])
     assert again["digest"] == first["digest"]
@@ -140,7 +145,7 @@ def test_keyed_draws_are_uniform_through_the_games_own_rng_api():
     # One counter step per draw: int + bool + float + the shuffle's own draws.
     # From v0.113.0 the shuffle draws once (a child Rng's seed) and runs its
     # four swaps on that child stream.
-    per_sample = 4 if sts2_client.GAME_VERSION == "v0.113.0" else 7
+    per_sample = 4 if sts2_client.GAME_VERSION in ("v0.113.0", "v0.114.0", "v0.115.0") else 7
     assert got["counter"] >= samples * per_sample
     # Critical values at p = 0.001. The key is fixed, so this cannot flake.
     for name, critical in [
@@ -374,6 +379,24 @@ def test_the_view_carries_the_hits_the_player_took(game):
         projected["player"]["unblocked_hits_this_combat"]
         == view["player"]["unblocked_hits_this_combat"]
     )
+
+
+def test_the_view_counts_whispering_earrings_auto_plays(game):
+    # GH #1907: Gold Axe scales on every finished play this combat
+    # (`CardPlaysFinished`), and Whispering Earring's turn-1 auto-plays finish
+    # before the fight's first screen, so a rebuilt board missed them (corpus
+    # seeds 180000541, 180001899). 3 + 1 energy pays for four 1-cost Defends.
+    state = game.start(character="Ironclad", seed="EARRING1907")
+    game.skip_neow(state)
+    r = game.set_player(
+        hp=80, max_hp=80, deck=["DEFEND_IRONCLAD"] * 10, relics=["WHISPERING_EARRING"], potions=[]
+    )
+    assert r.get("type") != "error", r
+    view = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+    assert view["player"]["card_plays_finished_this_combat"] == 4
+    projected = _project(view)
+    assert projected["_unclassified"] == []
+    assert projected["player"]["card_plays_finished_this_combat"] == 4
 
 
 def test_the_view_does_not_depend_on_the_draw_order():
@@ -790,7 +813,13 @@ def test_the_referee_view_keeps_the_starting_count_and_lists_both_tools(monkeypa
 ANY_TIME_POTIONS = {"FRUIT_JUICE", "BLOOD_POTION", "ENTROPIC_BREW", "FOUL_POTION"}
 # A run whose path offers both a potion reward and a chest under KEY. Content
 # differs between game builds, so each build has its own.
-REWARD_LABELS = {"v0.107.1": "REWARD6", "v0.111.0": "REWARD0", "v0.113.0": "REWARD1"}
+REWARD_LABELS = {
+    "v0.107.1": "REWARD6",
+    "v0.111.0": "REWARD0",
+    "v0.113.0": "REWARD1",
+    "v0.114.0": "REWARD1",
+    "v0.115.0": "REWARD1",
+}
 REWARD_LABEL = REWARD_LABELS.get(sts2_client.GAME_VERSION, "REWARD6")
 
 
@@ -833,12 +862,20 @@ def _skip_a_relic_and_a_potion(label: str) -> tuple[dict[str, str], dict]:
     with Host(referee=True) as host:
         state = _referee_run(host, label)
         rnd = referee_spike.random.Random(label)
+        opened = None  # the card reward taken last; skipped, it stays (GH #2089)
         for _ in range(3000):
             if state["decision"] == "game_over" or len(skipped) == 2:
                 break
             if state["decision"] != "rewards":
+                if state["decision"] != "card_reward":
+                    opened = None
                 state = host.send(**_next_screen_action(state, rnd))
                 continue
+            if opened is not None and any(r["index"] == opened for r in state["rewards"]):
+                state = host.send(cmd="action", action="skip_reward", args={"reward_index": opened})
+                opened = None
+                continue
+            opened = None
             listed = {a["action"] for a in state["legal_actions"]}
             assert {"take_reward", "skip_reward", "proceed"} <= listed
             target = next(
@@ -851,6 +888,8 @@ def _skip_a_relic_and_a_potion(label: str) -> tuple[dict[str, str], dict]:
             )
             if target is None:
                 pick = state["rewards"][0]
+                if pick["type"] == "card":
+                    opened = pick["index"]
                 state = host.send(
                     cmd="action", action="take_reward", args={"reward_index": pick["index"]}
                 )
@@ -962,6 +1001,50 @@ def test_the_reward_screen_lists_each_reward_with_take_and_skip():
         {"action": "discard_potion", "args": {"potion_index": 0}},
         {"action": "discard_potion", "args": {"potion_index": 1}},
     ]
+
+
+def test_a_skipped_card_reward_stays_on_the_reward_screen():
+    # GH #2089: the card screen's Skip is EndSelectionAndDoNotCompleteReward,
+    # so the game re-enables the reward's button (NRewardButton.GetReward).
+    # Open it, skip, take the gold, reopen it: the same cards, still pickable.
+    label = "SKIPCARD1"
+    with Host(referee=True) as host:
+        state = _referee_run(host, label)
+        rnd = referee_spike.random.Random(label)
+        for _ in range(400):
+            if state.get("decision") == "rewards":
+                break
+            state = host.send(**_next_screen_action(state, rnd))
+        assert state["decision"] == "rewards", state.get("decision")
+        card = next(r for r in state["rewards"] if r["type"] == "card")
+        gold = next(r for r in state["rewards"] if r["type"] == "gold")
+        listed = [r["index"] for r in state["rewards"]]
+        deck = state["player"]["deck_size"]
+
+        opened = host.send(cmd="action", action="take_reward", args={"reward_index": card["index"]})
+        assert opened["decision"] == "card_reward"
+        offered = [c["id"] for c in opened["cards"]]
+
+        back = host.send(cmd="action", action="skip_card_reward")
+        assert back["decision"] == "rewards", back.get("decision")
+        assert [r["index"] for r in back["rewards"]] == listed
+        assert {"action": "take_reward", "args": {"reward_index": card["index"]}} in back[
+            "legal_actions"
+        ]
+
+        paid = host.send(cmd="action", action="take_reward", args={"reward_index": gold["index"]})
+        assert paid["decision"] == "rewards"
+        assert [r["index"] for r in paid["rewards"]] == [card["index"]]
+        assert paid["player"]["gold"] == back["player"]["gold"] + gold["amount"]
+
+        reopened = host.send(
+            cmd="action", action="take_reward", args={"reward_index": card["index"]}
+        )
+        assert reopened["decision"] == "card_reward"
+        assert [c["id"] for c in reopened["cards"]] == offered
+        picked = host.send(cmd="action", action="select_card_reward", args={"card_index": 0})
+        assert picked["type"] == "decision" and picked["decision"] != "rewards"
+        assert picked["player"]["deck_size"] == deck + 1
 
 
 def test_a_default_host_still_takes_the_rewards_itself():
