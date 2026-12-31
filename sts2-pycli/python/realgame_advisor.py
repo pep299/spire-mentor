@@ -75,7 +75,7 @@ from realgame_control import BRIDGE_MESSAGE_TYPES, BugReportForward, ControlPlan
 from realgame_instinct import InstinctAdvisor, InstinctUnavailable
 from realgame_livetree import LiveRunTree
 from realgame_workbench_log import WorkbenchRunLogger
-from sts2_client import BETA_GAME_VERSIONS
+from sts2_client import BETA_GAME_VERSIONS, LEGACY_GAME_VERSION
 from sts2_hint.recommender import (
     CHANNEL_STABLE_IDX,
     CHOOSE_SKIP_STABLE_IDX,
@@ -1174,6 +1174,77 @@ class LastCombat:
 LAST_COMBAT = LastCombat()
 
 
+def _room_entry_heal(state: dict[str, Any]) -> int:
+    """HP that heals on entering the fight's room after the last out-of-fight
+    screen (the bench's ``_fight_start_hp`` entry). Twin of the native
+    ``serve.rs`` ``room_entry_heal`` (GH #1917, #1947).
+
+    - Pantograph's 25 on a boss (``Pantograph.BeforeCombatStart``).
+    - Planisphere's 5 entering a room at a ``?`` map point
+      (``Planisphere.AfterRoomEntered``). From v0.111.0 only the point's first
+      room heals (``CurrentRoomCount <= 1``), so a fight an event button starts
+      (the point's second room) adds nothing: its event page already showed
+      the heal. v0.107.1 checks no room count. Needs the envelope's
+      ``map_point_type`` and ``room_count``; a mod before them adds nothing.
+    """
+    relics = [
+        str((r or {}).get("id") or "").upper().removeprefix("RELIC.")
+        for r in (state.get("run_state") or {}).get("relics") or []
+        if not (r or {}).get("is_melted")
+    ]
+    heal = 0
+    if str(state.get("room_type") or "").lower() == "boss" and "PANTOGRAPH" in relics:
+        heal += 25
+    count = state.get("room_count")
+    first_room = isinstance(count, int) and (
+        count <= 1 or envelope_game_version(state) == LEGACY_GAME_VERSION
+    )
+    at_unknown = str(state.get("map_point_type") or "").lower() == "unknown"
+    if at_unknown and first_room and "PLANISPHERE" in relics:
+        heal += 5
+    return heal
+
+
+class FightRunHp:
+    """GH #1917: the engine keeps ``run_state.current_hp`` at its pre-fight
+    value for the whole fight, so the net trained on RUNCTX ``R_HP`` = the HP
+    the fight STARTED on, while the mod sends the live run HP. ``freeze``
+    rewrites a fight's ``state.run_state.{hp,max_hp}`` to the fight-entry value:
+    the last out-of-fight ``(hp, max_hp)`` plus the room-entry heal, or, after a
+    reconnect with no prior screen, the message's own. The ``combat`` block keeps
+    the live fight HP. Twin of the native ``serve.rs`` ``freeze_fight_run_hp``
+    (GH #1947: without it the two advisors answered differently)."""
+
+    def __init__(self) -> None:
+        self.room: tuple[int, int] | None = None
+        self.fight: tuple[int, int] | None = None
+
+    def freeze(self, state: dict[str, Any]) -> None:
+        rs = state.get("run_state")
+        rs = rs if isinstance(rs, dict) else {}
+        hp, max_hp = rs.get("hp"), rs.get("max_hp")
+        live = (hp, max_hp) if isinstance(hp, int) and isinstance(max_hp, int) else None
+        if not isinstance(state.get("combat"), dict):
+            self.fight = None
+            if live is not None:
+                self.room = live
+            return
+        if self.fight is None:
+            if self.room is not None:
+                room_hp, room_max = self.room
+                self.fight = (min(room_hp + _room_entry_heal(state), room_max), room_max)
+            else:
+                self.fight = live
+        if self.fight is not None and isinstance(state.get("run_state"), dict):
+            # A copy: ``state`` is a shallow copy of the message.
+            state["run_state"] = {**rs, "hp": self.fight[0], "max_hp": self.fight[1]}
+
+
+#: Singleton written by ``_handle_advice_request`` (process-wide, as the native
+#: advisor's ``Advisor::{room_hp, fight_hp}``).
+RUN_HP = FightRunHp()
+
+
 def companion_search_tree(cs: Any, cfg: RecommendConfig, sims: int) -> dict[str, Any]:
     """A single-tree search over ``cs`` in the workbench's ``search_tree``
     payload shape, pruned to keep log records bounded.
@@ -1799,6 +1870,7 @@ def _handle_advice_request(
         check_supported_characters(msg)
         state = dict(msg)
         state["type"] = advice_for
+        RUN_HP.freeze(state)
         is_boss = (state.get("room_type") or "") == "Boss"
         sims = args.boss_sims if is_boss else args.sims
         fight_cfg = fight_search_cfg(cfg, state)
@@ -1842,6 +1914,10 @@ def _handle_advice_request(
                 state, fight_cfg, sims, mirror, getattr(args, "plan_budget_s", None)
             )
             advice = apply_ally_wait(state, advice)
+            set_target = getattr(mirror, "set_advice_target", None)
+            if set_target is not None:
+                # GH #1918: a killing play's null target is recovered from it.
+                set_target((advice.get("best") or {}).get("target_index"))
             LAST_COMBAT.put(state_id, cs, call_cfg)
             if args.log_search_tree > 0 and logged_step:
                 try:

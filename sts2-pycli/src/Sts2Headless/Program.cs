@@ -14,6 +14,9 @@ class Program
         WriteIndented = false,
     };
 
+    [System.Runtime.InteropServices.DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint TimeBeginPeriod(uint milliseconds);
+
     static void Main(string[] args)
     {
         // Prevent unhandled exceptions from crashing the process
@@ -26,6 +29,13 @@ class Program
             Console.Error.WriteLine($"[WARN] Unobserved task exception: {e.Exception?.Message}");
             e.SetObserved();
         };
+
+        // The host polls the game with Thread.Sleep(1) (WaitForActionExecutor waits
+        // for 5 idle pumps after every action). Windows rounds a sleep up to the
+        // timer tick, 15.6 ms unless the process asks for less, so each action
+        // cost ~120 ms there against a few ms on Linux. Ask for 1 ms.
+        if (OperatingSystem.IsWindows())
+            _ = TimeBeginPeriod(1);
 
         // Set up assembly resolution to find game DLLs: lib/<GameVersion>/, the
         // build this binary was compiled against (see HeadlessPaths).
@@ -53,6 +63,8 @@ class Program
         // code can draw. See RefereeRng.
         if (Referee.Keyed)
             RefereeRng.Install();
+        // GH #2125 diagnostic: STS2_RNG_LOG=<dir> logs every draw.
+        RngLog.Install();
 
         // GH #1283: count every error the game swallows (all modes).
         HostFaults.InstallGameHooks();
@@ -71,6 +83,11 @@ class Program
             // The game build this oracle links against (GH #789); the Python
             // client checks it against the version it asked for.
             ["game_version"] = HeadlessPaths.GameVersion,
+            // The version of the referee's view contract (RefereeView).
+            ["view_version"] = RefereeView.ViewVersion,
+            // The .NET runtime replies are serialized by. Spire Bench 0.3
+            // receipts hash reply bytes, so a transcript records it.
+            ["runtime"] = System.Environment.Version.ToString(),
         });
 
         string? line;
@@ -83,7 +100,10 @@ class Program
             try
             {
                 var cmd = JsonSerializer.Deserialize<JsonElement>(line);
+                if (RngLog.On && cmd.TryGetProperty("cmd", out var cn) && cn.GetString() == "start_run")
+                    RngLog.Mark(cmd.TryGetProperty("seed", out var sd) ? sd.GetString() : null, Referee.Keyed);
                 result = HandleCommand(sim, cmd);
+                RngLog.Flush();
             }
             catch (JsonException ex)
             {
@@ -159,6 +179,27 @@ class Program
         }
     }
 
+    static Dictionary<string, object?> StartRunCmd(RunSimulator sim, JsonElement cmd) =>
+        sim.StartRun(
+                    cmd.TryGetProperty("character", out var ch) ? ch.GetString() ?? "Ironclad" : "Ironclad",
+                    cmd.TryGetProperty("ascension", out var asc) ? asc.GetInt32() : 0,
+                    cmd.TryGetProperty("seed", out var s) ? s.GetString() : null,
+                    cmd.TryGetProperty("lang", out var lang) ? lang.GetString() ?? "en" : "en",
+                    cmd.TryGetProperty("played_save", out var ps) && ps.GetBoolean(),
+                    // "overgrowth" | "underdocks" | "roll". Omit for the historical
+                    // default (GetDefaultList => Overgrowth). See RunSimulator.
+                    cmd.TryGetProperty("act1", out var a1) ? a1.GetString() : (Referee.Keyed ? "roll" : null),
+                    // GH #1069: surface a `potion_swap` decision when a potion
+                    // reward finds a full belt, instead of dropping it.
+                    // Referee runs always surface it: a silent drop is not the game.
+                    Referee.Keyed || (cmd.TryGetProperty("interactive_potion_swap", out var ips) && ips.GetBoolean()),
+                    // GH #1346: "standard" (default) | "dread" (v0.113.0+).
+                    // GH #1347: | "blitz" (v0.113.0+; ascension = Blitz level 0..5).
+                    cmd.TryGetProperty("game_mode", out var gmode) ? gmode.GetString() : null,
+                    // GH #1286: the player's unlocks, for replaying recorded runs.
+                    cmd.TryGetProperty("profile", out var prof) && prof.ValueKind == JsonValueKind.Object ? ParseProfile(prof) : null
+                );
+
     static Dictionary<string, object?>? HandleCommand(RunSimulator sim, JsonElement cmd)
     {
         var cmdType = cmd.GetProperty("cmd").GetString() ?? "";
@@ -212,9 +253,19 @@ class Program
             {
                 var stats = RefereeRng.Stats();
                 stats["unclassified_fields"] = RefereeView.UnclassifiedFields();
+                // The view contract's other two checks (paths only), and the
+                // text variables no rule turned into data.
+                stats["mistyped_fields"] = RefereeView.MistypedFields();
+                stats["missing_fields"] = RefereeView.MissingFields();
+                stats["text_only_vars"] = TextVars.Unresolved();
                 return stats;
             }
-            if (cmdType is "start_run" or "referee_selftest")
+            if (cmdType == "start_run" && ExperimentHooks.Vanilla)
+            {
+                // Experiment-only control arm (docs/experiments/2026-11-30-sv-spire-bench):
+                // the game's own RNG, seeded by the seed string; the key is ignored.
+            }
+            else if (cmdType is "start_run" or "referee_selftest")
             {
                 var keyHex = cmd.TryGetProperty("rng_key", out var rk) ? rk.GetString() : null;
                 if (keyHex == null || keyHex.Length != 64)
@@ -232,28 +283,20 @@ class Program
                 return new Dictionary<string, object?> { ["type"] = "error", ["code"] = "bad_request", ["message"] = "STS2_KEYED_RNG needs start_run.rng_key (64 hex chars)" };
             RefereeRng.Arm(Convert.FromHexString(keyHex));
         }
+        if (cmdType == "start_run" && ExperimentHooks.HasTransplants)
+        {
+            var started = StartRunCmd(sim, cmd);
+            var seedStr = cmd.TryGetProperty("seed", out var ts) ? ts.GetString() : null;
+            if (started.TryGetValue("type", out var st) && st as string != "error"
+                && seedStr != null && ExperimentHooks.TransplantFor(seedStr) is { } tp)
+                return sim.Transplant(tp.act, tp.player);
+            return started;
+        }
         switch (cmdType)
         {
             case "start_run":
-                return sim.StartRun(
-                    cmd.TryGetProperty("character", out var ch) ? ch.GetString() ?? "Ironclad" : "Ironclad",
-                    cmd.TryGetProperty("ascension", out var asc) ? asc.GetInt32() : 0,
-                    cmd.TryGetProperty("seed", out var s) ? s.GetString() : null,
-                    cmd.TryGetProperty("lang", out var lang) ? lang.GetString() ?? "en" : "en",
-                    cmd.TryGetProperty("played_save", out var ps) && ps.GetBoolean(),
-                    // "overgrowth" | "underdocks" | "roll". Omit for the historical
-                    // default (GetDefaultList => Overgrowth). See RunSimulator.
-                    cmd.TryGetProperty("act1", out var a1) ? a1.GetString() : (Referee.Keyed ? "roll" : null),
-                    // GH #1069: surface a `potion_swap` decision when a potion
-                    // reward finds a full belt, instead of dropping it.
-                    // Referee runs always surface it: a silent drop is not the game.
-                    Referee.Keyed || (cmd.TryGetProperty("interactive_potion_swap", out var ips) && ips.GetBoolean()),
-                    // GH #1346: "standard" (default) | "dread" (v0.113.0+).
-                    // GH #1347: | "blitz" (v0.113.0+; ascension = Blitz level 0..5).
-                    cmd.TryGetProperty("game_mode", out var gmode) ? gmode.GetString() : null,
-                    // GH #1286: the player's unlocks, for replaying recorded runs.
-                    cmd.TryGetProperty("profile", out var prof) && prof.ValueKind == JsonValueKind.Object ? ParseProfile(prof) : null
-                );
+                return StartRunCmd(sim, cmd);
+
 
             case "epochs":
                 return sim.Epochs();
@@ -363,6 +406,17 @@ class Program
             case "dump_events":
                 return sim.DumpEvents();
 
+            case "dump_text_vars":
+                return sim.DumpTextVars();
+
+            case "dump_view_schema":
+                return new Dictionary<string, object?>
+                {
+                    ["type"] = "view_schema",
+                    ["schema"] = RefereeView.Schema(HeadlessPaths.GameVersion),
+                    ["untyped"] = RefereeView.UntypedFields(),
+                };
+
             case "set_player":
             {
                 var args = new Dictionary<string, JsonElement>();
@@ -377,6 +431,15 @@ class Program
                 var encounter = cmd.TryGetProperty("encounter", out var enc) ? enc.GetString() : null;
                 var eventId = cmd.TryGetProperty("event", out var ev) ? ev.GetString() : null;
                 return sim.EnterRoom(roomType, encounter, eventId);
+            }
+
+            case "load_public_state":
+            {
+                // The Spire Bench reference loader (PublicStateLoader.cs).
+                if (!cmd.TryGetProperty("observation", out var observation) || observation.ValueKind != JsonValueKind.Object)
+                    return new Dictionary<string, object?> { ["type"] = "error", ["message"] = "load_public_state needs an observation" };
+                long fillSeed = cmd.TryGetProperty("fill_seed", out var fs) ? fs.GetInt64() : 0;
+                return sim.LoadPublicState(observation, fillSeed);
             }
 
             case "set_draw_order":
@@ -397,12 +460,30 @@ class Program
             case "potion_belt":
                 return sim.PotionBelt();
 
+            // Experiment-only: hidden values for a full-information arm
+            // (TruthProbe.cs). Never in referee mode.
+            case "truth_probe":
+                if (Referee.Mode)
+                    return new Dictionary<string, object?> { ["type"] = "error", ["code"] = "not_available", ["message"] = "truth_probe is not available in referee mode" };
+                return sim.TruthProbe();
+
             // GH #1299: hash every game method a host prefix can skip.
             case "override_fingerprints":
                 return OverrideFingerprints.Collect(cmd.TryGetProperty("dump", out var dmp) && dmp.GetBoolean());
 
             case "get_state":
                 return sim.GetState();
+
+            // GH #2211: the shipped mod (STS2_MOD_DLL) hosted: its bridge on
+            // a loopback port, its runtime mode, its timers; its board alone.
+            case "mod_board":
+                return sim.ModBoard();
+            case "mod_host":
+                return sim.ModHost(cmd.TryGetProperty("port", out var mp) ? mp.GetInt32() : 0);
+            case "mod_mode":
+                return sim.ModMode(cmd.TryGetProperty("mode", out var mm) ? mm.GetString() ?? "Off" : "Off");
+            case "mod_pump":
+                return sim.ModPump();
 
             // GH #1088 state-mutation trace (see StateTrace).
             case "trace":

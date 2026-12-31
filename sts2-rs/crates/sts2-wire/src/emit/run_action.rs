@@ -84,6 +84,12 @@ pub fn run_action_to_value(a: &RunAction) -> Value {
             set(&mut d, "action", "grant_deck_card");
             set(&mut d, "idx", *idx);
         }
+        RunAction::CrystalSphereClick { x, y, big } => {
+            set(&mut d, "action", "crystal_sphere_click");
+            set(&mut d, "x", *x);
+            set(&mut d, "y", *y);
+            set(&mut d, "big", *big);
+        }
         RunAction::SmithCard { idx } => {
             set(&mut d, "action", "smith_card");
             set(&mut d, "idx", *idx);
@@ -109,6 +115,10 @@ pub fn run_action_to_value(a: &RunAction) -> Value {
         }
         RunAction::SacrificeCardReward => {
             set(&mut d, "action", "sacrifice_card_reward");
+        }
+        // GH #1608: Driftwood's REROLL button.
+        RunAction::RerollCardReward => {
+            set(&mut d, "action", "reroll_card_reward");
         }
         RunAction::CombatResolveChoice { option } => {
             set(&mut d, "action", "combat_resolve_choice");
@@ -175,6 +185,11 @@ fn opt_usize(d: &Map<String, Value>, k: &str) -> Result<Option<usize>, EmitError
 
 fn req_usize(d: &Map<String, Value>, k: &str) -> Result<usize, EmitError> {
     opt_usize(d, k)?.ok_or_else(|| EmitError::new(format!("missing required key {k:?}")))
+}
+
+fn req_u8(d: &Map<String, Value>, k: &str) -> Result<u8, EmitError> {
+    u8::try_from(req_usize(d, k)?)
+        .map_err(|_| EmitError::new(format!("key {k:?} must fit in a byte")))
 }
 
 fn opt_u32(d: &Map<String, Value>, k: &str) -> Result<Option<u32>, EmitError> {
@@ -283,6 +298,11 @@ pub fn run_action_from_value(v: &Value) -> Result<RunAction, EmitError> {
         "grant_deck_card" => RunAction::GrantDeckCard {
             idx: req_usize(d, "idx")?,
         },
+        "crystal_sphere_click" => RunAction::CrystalSphereClick {
+            x: req_u8(d, "x")?,
+            y: req_u8(d, "y")?,
+            big: d.get("big").and_then(Value::as_bool).unwrap_or(true),
+        },
         "rest_option" => RunAction::RestOption {
             idx: req_usize(d, "idx")?,
         },
@@ -298,6 +318,7 @@ pub fn run_action_from_value(v: &Value) -> Result<RunAction, EmitError> {
             idx: req_usize(d, "idx")?,
         },
         "sacrifice_card_reward" => RunAction::SacrificeCardReward,
+        "reroll_card_reward" => RunAction::RerollCardReward,
         // Bead `sts2-rs-i6h9i.1`: surface in-combat pending-choice
         // resolution (added to the core RunManager API in `sts2-rs-6dtxp`)
         // so the replay driver can resolve choices MCTS opens mid-combat.
@@ -413,10 +434,16 @@ mod tests {
             RunAction::ConfirmDeckSelection,
             RunAction::EnchantDeckCard { idx: 4 },
             RunAction::GrantDeckCard { idx: 0 },
+            RunAction::CrystalSphereClick {
+                x: 5,
+                y: 10,
+                big: false,
+            },
             RunAction::RestOption { idx: 1 },
             RunAction::EventChoice { idx: 2 },
             RunAction::CollectTreasure,
             RunAction::SacrificeCardReward,
+            RunAction::RerollCardReward,
             RunAction::CombatResolveChoice { option: Some(0) },
             RunAction::CombatResolveChoice { option: None },
             RunAction::CombatResolveChoiceTakeFirst { count: 2 },

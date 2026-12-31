@@ -272,8 +272,14 @@ class RustGame(GameBackend):
         target_convention: str = "native",
         game_version: str | None = None,
         agent_lane: bool = False,
+        human_play: bool = False,
     ) -> None:
         self.rm: Any = None
+        # A human plays this run (the workbench session): it shows the event
+        # options that would kill the player, as the game does
+        # (``RunManager.offer_lethal_event_options``). The policies acting on
+        # it still skip them. Off for every harness, which plays as the agent.
+        self._human_play = human_play
         # GH #1610: the agent-mode parity lane. The run is built in full agent
         # mode (``mode="agent"``, with ``ooc_potion_actions``) while still
         # speaking the C# dialect (``target_convention="csharp"``), and the
@@ -326,6 +332,10 @@ class RustGame(GameBackend):
         # for the shop service), and the next ``select_cards``/``skip_select``
         # resolves or cancels it.
         self._shop_removal_pick = False
+        # Whether ``start`` armed a referee key on this thread (GH #2131).
+        self._keyed = False
+        # The deck index behind each row of that picker (C# dialect).
+        self._shop_removal_rows: list[int] = []
         # Gold / relics / room as they stood BEFORE the action currently being
         # applied, so ``_serialize`` can tell what a just-entered treasure room
         # paid out (see ``_treasure_reveal``). ``None`` until the first action.
@@ -348,9 +358,26 @@ class RustGame(GameBackend):
         act1: str = "overgrowth",
         interactive_potion_swap: bool = False,
         game_mode: str | None = None,
+        rng_key: bytes | None = None,
+        referee: bool = False,
     ) -> dict[str, Any]:
+        """``rng_key`` (32 bytes) plays the Spire Bench referee's dice: every
+        stream of the run draws from that episode key, as a C# host started
+        with ``STS2_KEYED_RNG=1`` does (GH #2131). The key is armed on this
+        thread, so step the run from it.
+
+        ``referee`` offers what the referee's C# host offers an agent: the
+        event options that would kill the player, Trial's Double Down
+        (GH #2138), the Crystal Sphere's clicks (GH #2135), a skipped
+        card reward kept on the reward screen (GH #2139), and The
+        Architect's epilogue before the win (GH #2140)."""
+        import sts2_client
         import sts2_rs
 
+        if rng_key is not None or getattr(sts2_rs, "referee_key_armed", lambda: False)():
+            # Disarmed by ``close`` or the next unkeyed start on this thread.
+            sts2_rs.arm_referee_key(rng_key, self.game_version or sts2_client.GAME_VERSION)
+        self._keyed = rng_key is not None
         self.character = character
         self.act1 = act1
         # GH #1346: `"dread"` starts a Dread run (ascension forced to 10, as
@@ -385,6 +412,21 @@ class RustGame(GameBackend):
             interactive_potion_swap=interactive_potion_swap,
             **mode_kwargs,
         )
+        self._offer_lethal_options()
+        if referee:
+            self.rm.offer_lethal_event_options = True
+            self.rm.offer_abandon_run_options = True
+            # GH #2135: the Crystal Sphere a cell at a time.
+            self.rm.crystal_sphere_screen = True
+            # GH #2139: a skipped card reward stays on the reward screen.
+            self.rm.card_reward_skip_returns = True
+            # GH #2140: The Architect speaks before the win.
+            self.rm.architect_epilogue = True
+            # GH #2148: Smith shows its screen for one upgradable card too.
+            self.rm.smith_single_card_screen = True
+        if self._agent_lane:
+            # GH #1608: the lane compares the game's card-reward Reroll too.
+            self.rm.card_reward_reroll = True
         # Apply the remembered play-log recording preference now that the
         # RunManager exists (set_record_card_plays no-ops while rm is None).
         if self._record_card_plays and hasattr(self.rm, "set_record_card_plays"):
@@ -392,6 +434,12 @@ class RustGame(GameBackend):
         if self._record_combat_log and hasattr(self.rm, "set_record_combat_log"):
             self.rm.set_record_combat_log(True)
         return self._serialize()
+
+    def _offer_lethal_options(self) -> None:
+        """Show a human the event options that would kill them (see
+        ``human_play``); the agent lane keeps agent mode's withhold."""
+        if self._human_play and not self._agent_lane:
+            self.rm.offer_lethal_event_options = True
 
     def _decision_kwargs(self) -> dict[str, Any]:
         """The ``RunManager`` decision bundle :meth:`start` builds with.
@@ -438,6 +486,25 @@ class RustGame(GameBackend):
             return _err(f"unknown event {name!r}")
         return self._serialize()
 
+    def enter_event(self, event_id: str) -> dict[str, Any]:
+        """Enter an Event room bound to ``event_id`` and serialize it.
+
+        The twin of the C# oracle's ``enter_room {type: event}``: unlike
+        :meth:`force_event` it also moves the run into the event phase, so it
+        works from the map (``RunManager.debug_enter_event``). It takes the C#
+        ``Id.Entry`` (``WUPPY_IN_TROUBLE``) or the engine name. Like the C#
+        room entry it advances the act's event cursor by one
+        (``MarkRoomVisited``, ``RunManager.cs:1340``) and draws no RNG.
+        """
+        if self.rm is None:
+            return _err("no live run")
+        try:
+            self.rm.debug_enter_event(event_id)
+        except ValueError as exc:
+            return _err(str(exc))
+        self.rm.debug_mark_event_room_visited()
+        return self._serialize()
+
     def start_faithful(
         self, *, character: str, seed: int, ascension: int = 0, act1: str = "roll"
     ) -> dict[str, Any]:
@@ -479,6 +546,7 @@ class RustGame(GameBackend):
             act1=self.act1,
             mode="agent",  # GH #981: see `start` above
         )
+        self._offer_lethal_options()
         if self._record_card_plays and hasattr(self.rm, "set_record_card_plays"):
             self.rm.set_record_card_plays(True)
         if self._record_combat_log and hasattr(self.rm, "set_record_combat_log"):
@@ -541,6 +609,7 @@ class RustGame(GameBackend):
             # The game rolled this for the player; `roll` makes the same roll.
             act1="roll",
         )
+        self._offer_lethal_options()
         self.act1 = self.rm.act1
         self._import_notes: list[str] = []
 
@@ -615,6 +684,12 @@ class RustGame(GameBackend):
 
     def close(self) -> None:
         self.rm = None
+        if self._keyed:
+            # A keyed run armed its thread (``start``): leave it unarmed.
+            import sts2_rs
+
+            sts2_rs.arm_referee_key(None, self.game_version)
+            self._keyed = False
 
     def set_record_card_plays(self, on: bool) -> None:
         # Remember the preference so it survives being set before ``start``
@@ -788,6 +863,9 @@ class RustGame(GameBackend):
         Rows come from the engine's own ``shop_remove_card`` offers (absent
         once the service is used or unaffordable), with ``index`` = the
         action's raw ``deck_idx`` so the follow-up ``select_cards`` maps 1:1.
+        In the C# dialect ``index`` is the row's position, as the C# host
+        numbers its removal screen (unremovable cards are not rows, so a deck
+        index there named the wrong card; GH #2131's transcript replay).
         """
         offers = [a for a in self.rm.available_actions() if a.get("action") == "shop_remove_card"]
         if not offers:
@@ -795,6 +873,7 @@ class RustGame(GameBackend):
         deck = self.rm.master_deck_detailed()
         enchants = self.rm.master_deck_enchantments()
         cards = []
+        rows: list[int] = []
         for a in offers:
             i = int(a.get("deck_idx", -1))
             if not 0 <= i < len(deck):
@@ -803,7 +882,7 @@ class RustGame(GameBackend):
             loc = display_maps.loc_id(cid)
             cards.append(
                 {
-                    "index": i,
+                    "index": len(cards) if self._target_convention == "csharp" else i,
                     "id": loc,
                     "name": f"{loc}.title",
                     "description": f"{loc}.description",
@@ -812,13 +891,19 @@ class RustGame(GameBackend):
                 }
             )
             _stamp_enchantment(cards[-1], enchants, i)
+            rows.append(i)
+        self._shop_removal_rows = rows
         self._shop_removal_pick = True
         state = self._serialize()
         state["decision"] = "card_select"
         state["cards"] = cards
-        state["min_select"] = 0  # min 0 → the CardSelect UI offers Skip (= cancel)
+        # min 0 → the CardSelect UI offers Skip (= cancel). The C# view says
+        # min 1 with ``cancelable`` (``FromDeckForRemoval``), which is what
+        # an agent reads (GH #2141).
+        state["min_select"] = 1 if self._agent_lane else 0
         state["max_select"] = 1
         state["can_skip"] = True
+        state["cancelable"] = True
         state["context"] = "remove"
         return state
 
@@ -829,7 +914,13 @@ class RustGame(GameBackend):
         first = raw.split(",")[0].strip()
         if action == "skip_select" or not first:
             return self._serialize()  # cancel → back to the shop
-        result = self.rm.take_action({"action": "shop_remove_card", "deck_idx": int(first)})
+        deck_idx = int(first)
+        if self._target_convention == "csharp":
+            rows = self._shop_removal_rows
+            if not 0 <= deck_idx < len(rows):
+                return _err(f"remove_card: no row {deck_idx}")
+            deck_idx = rows[deck_idx]
+        result = self.rm.take_action({"action": "shop_remove_card", "deck_idx": deck_idx})
         if result not in ("advanced", "run_over"):
             return _err(f"remove_card rejected by engine: {result}")
         return self._serialize()
@@ -851,6 +942,24 @@ class RustGame(GameBackend):
         # deck position — there is no pending-select state to lean on).
         if action == "remove_card":
             return self._open_shop_removal_pick()
+        # GH #2135: one Crystal Sphere divination (the referee's
+        # ``crystal_sphere_click``; the tool defaults to big, as there).
+        if action == "crystal_sphere_click":
+            tool = str(args.get("tool", "big"))
+            if tool not in ("big", "small"):
+                return _err(f"crystal_sphere_click: unknown tool '{tool}'")
+            try:
+                x, y = int(args["x"]), int(args["y"])
+            except (KeyError, TypeError, ValueError):
+                return _err("crystal_sphere_click requires 'x' and 'y'")
+            if not (0 <= x < 256 and 0 <= y < 256):
+                return _err(f"crystal_sphere_click: [{x},{y}] is off the grid")
+            result = self.rm.take_action(
+                {"action": "crystal_sphere_click", "x": x, "y": y, "big": tool == "big"}
+            )
+            if result not in ("advanced", "run_over"):
+                return _err(f"crystal_sphere_click rejected by engine: {result}")
+            return self._serialize()
         if self._shop_removal_pick and action in ("select_cards", "skip_select"):
             return self._resolve_shop_removal_pick(action, args)
         # Interactive deck removal is presented as a single pick-N card_select
@@ -891,19 +1000,22 @@ class RustGame(GameBackend):
                 if result not in ("advanced", "run_over"):
                     return _err(f"{action} rejected by engine: {result}")
             return self._serialize()
-        # Interactive deck transform (New Leaf): likewise a single pick-N
-        # card_select. C# applies transforms in ASCENDING original-index
-        # order (`CardCmd.Transform`'s `PileIndexSort`), and each resolve
-        # removes its original (appending the replacement at the tail), so
-        # walk ascending and shift each later index down by the number of
-        # earlier removals.
+        # Interactive deck transform (New Leaf, The Trial, Morphic Grove,
+        # Symbiote, Astrolabe): likewise a single pick-N card_select. Each
+        # caller loops `CardCmd.TransformToRandom` over the picks in the order
+        # the player made them (the host keeps the client's order), and each
+        # call rolls its replacement, removes the original and appends the
+        # replacement at the tail. So walk in the order sent and shift each
+        # index down by the earlier picks below it (GH #2147: sorting rolled
+        # the replacements in the wrong order).
         if action == "select_cards" and getattr(self.rm, "pending_deck_transforms", 0) > 0:
             raw = args.get("indices", "")
-            idxs = sorted({int(s) for s in str(raw).split(",") if s.strip() != ""})
+            idxs = list(dict.fromkeys(int(s) for s in str(raw).split(",") if s.strip() != ""))
             if not idxs:
                 return _err("select_cards requires an index")
             for n, i in enumerate(idxs):
-                result = self.rm.take_action({"action": "transform_deck_card", "idx": i - n})
+                shift = sum(j < i for j in idxs[:n])
+                result = self.rm.take_action({"action": "transform_deck_card", "idx": i - shift})
                 if result not in ("advanced", "run_over"):
                     return _err(f"{action} rejected by engine: {result}")
             return self._serialize()
@@ -977,19 +1089,20 @@ class RustGame(GameBackend):
             return self._serialize()
         # Interactive multi-pick card grant (RoomFullOfCheese Gorge): a single
         # pick-N card_select over the generated options. C# adds the picks to
-        # the deck in selection (ascending-index) order; each grant removes its
-        # option, so walk ascending and shift each later index down by the
-        # number of earlier picks (mirrors the transform fan-out).
+        # the deck in the order the indices arrive (``ResolvePendingByIndices``
+        # keeps the client's order: ``"6,3"`` adds option 6, then 3; GH #2136).
+        # Each grant removes its option, so shift each index down by the
+        # earlier picks below it.
         if action == "select_cards" and getattr(self.rm, "pending_card_grants", 0) > 0:
             raw = args.get("indices", "")
-            idxs = sorted({int(s) for s in str(raw).split(",") if s.strip() != ""})
+            idxs = list(dict.fromkeys(int(s) for s in str(raw).split(",") if s.strip() != ""))
             # Optional grid (SeaGlass, MinSelect 0): any 0..=N picks, then a
             # confirm at idx == remaining option count.
             optional = int(getattr(self.rm, "pending_card_grant_min", 1)) == 0
             if not idxs and not optional:
                 return _err("select_cards requires an index")
             total = len(self.rm.card_grant_options())
-            steps = [i - n for n, i in enumerate(idxs)]
+            steps = [i - sum(j < i for j in idxs[:n]) for n, i in enumerate(idxs)]
             # ``keep_open`` (one pick of several, as the run env plays the
             # grid; ``run_policy._picks_on_an_up_to_n_screen``) leaves the
             # confirm to a later ``skip_select``.
@@ -1100,6 +1213,14 @@ class RustGame(GameBackend):
             }
         if action == "end_turn":
             return {"action": "end_turn"}
+        if action == "card_reward_alternative":
+            # GH #1608: a button beside the cards, numbered as the view's
+            # ``alternatives`` (``_fill_card_reward``).
+            alts = self._card_reward_alternatives()
+            i = int(args.get("alternative_index", -1))
+            if not 0 <= i < len(alts):
+                raise _Unsupported(f"no card reward alternative {i} ({len(alts)} offered)")
+            return alts[i][1]
         if action == "use_potion":
             # ``potion_index`` is the belt slot; in combat the rust backend's
             # ``potions()`` reflects the combat-side belt, so the slot lines up
@@ -1160,7 +1281,8 @@ class RustGame(GameBackend):
                 return {"action": "pick_card_reward", "idx": None}
             if getattr(self.rm, "pending_claws_select", False):
                 return {"action": "confirm_deck_selection"}
-            # GH #1619: cancel Smith's or Cook's select, back to the campfire.
+            # GH #1619: cancel Smith's or Cook's select, back to the campfire;
+            # GH #2087: a reward-screen card removal's, back to the screen.
             if getattr(self.rm, "deck_select_cancelable", False):
                 return {"action": "confirm_deck_selection"}
             # GH #1347: a Blitz ware's deck pick is cancelable; the cancel
@@ -1377,6 +1499,11 @@ class RustGame(GameBackend):
         decision = _PHASE_TO_DECISION.get(phase, "unknown")
         self._option_actions = []
 
+        # GH #2135: a Crystal Sphere divination in play (``referee`` runs).
+        sphere = rm.crystal_sphere_view() if hasattr(rm, "crystal_sphere_view") else None
+        if sphere is not None:
+            return {**self._base_state("crystal_sphere"), **sphere}
+
         # An interactive deck mutation the engine is waiting on preempts the
         # phase: it offers the pick regardless of ``phase()``, so render that
         # pick as a deck ``card_select`` before anything the phase would show.
@@ -1547,6 +1674,10 @@ class RustGame(GameBackend):
         # the player's run-wide relics / potions / deck / gold from ``_player()``.
         if "osty" in view:
             state["osty"] = view["osty"]
+        # Regent's stars (GH #2143): ``build_combat_view`` lifts them to the
+        # top level, but this merge never carried them into the view.
+        if "stars" in view:
+            state["stars"] = view["stars"]
         for k in (
             "round",
             "energy",
@@ -1577,8 +1708,20 @@ class RustGame(GameBackend):
         # handling), where it then surfaces the *start* node's children; mirror
         # that by falling back to row 0 so the displayed nodes match the moves
         # the engine actually offers, instead of mislabeling them as row 1.
-        rows = (rm.full_map() or {}).get("rows") or []
+        full = rm.full_map() or {}
+        rows = full.get("rows") or []
         node_at = {(n["col"], n["row"]): n for row in rows for n in row}
+        # The boss nodes sit outside ``rows``; without them the boss choice
+        # had no type (GH #2142).
+        boss, second = full.get("boss"), full.get("second_boss")
+        if boss:
+            boss = dict(boss)
+            if second:
+                # A10's first boss leads on to the second.
+                boss["children"] = [{"col": second["col"], "row": second["row"]}]
+            node_at.setdefault((boss["col"], boss["row"]), boss)
+        if second:
+            node_at.setdefault((second["col"], second["row"]), second)
         coord = rm.map_coord()
         current = node_at.get(tuple(coord)) if coord is not None else None
         if current is None:
@@ -1587,14 +1730,26 @@ class RustGame(GameBackend):
         # col -> child node, from the current node's outgoing edges.
         children = (current.get("children") or []) if current is not None else []
         child_by_col = {c["col"]: node_at.get((c["col"], c["row"]), c) for c in children}
-        state["choices"] = [
-            {
-                "col": c,
-                "row": child_by_col[c]["row"] if c in child_by_col else None,
-                "type": child_by_col[c].get("type") if c in child_by_col else None,
-            }
-            for c in move_cols
-        ]
+        # Winged Boots fly to a next-row node that is no child (GH #2148).
+        next_row = children[0]["row"] if children else None
+        if next_row is None and current is not None and current.get("row") is not None:
+            next_row = current["row"] + 1
+
+        def node_for(col: int) -> dict[str, Any] | None:
+            if col in child_by_col:
+                return child_by_col[col]
+            return node_at.get((col, next_row)) if next_row is not None else None
+
+        state["choices"] = []
+        for c in move_cols:
+            node = node_for(c)
+            state["choices"].append(
+                {
+                    "col": c,
+                    "row": node["row"] if node is not None else None,
+                    "type": node.get("type") if node is not None else None,
+                }
+            )
 
     def _fill_card_removal(self, state: dict[str, Any]) -> None:
         """Deck card_select for a pending interactive removal.
@@ -1605,7 +1760,12 @@ class RustGame(GameBackend):
         that granularity: ``min_select``/``max_select`` are the full pending
         count, and ``act`` resolves every chosen index in one step (the engine
         still models it as N sequential ``remove_deck_card`` picks internally).
-        Mandatory (no skip). Bead ``sts2-rs-1hiht``.
+        Mandatory (no skip), except where the engine offers a cancel
+        (``deck_select_cancelable``): Cook's select on a
+        ``deck_select_screens`` run (GH #1619), and a card removal taken off
+        the reward screen (C# ``DoUnsyncedCardRemoval`` opens it with
+        ``Cancelable = true``; the cancel leaves the reward listed, GH #2087).
+        Bead ``sts2-rs-1hiht``.
         """
         # C# ``FromDeckForRemoval`` offers REMOVABLE cards with Curse-type
         # sorted to the front; ``index`` is a position in that order (the
@@ -1618,7 +1778,7 @@ class RustGame(GameBackend):
             loc = display_maps.loc_id(cid)
             cards.append(
                 {
-                    "index": i,
+                    "index": len(cards) if self._target_convention == "csharp" else i,
                     "id": loc,
                     "name": f"{loc}.title",
                     "description": f"{loc}.description",
@@ -1634,7 +1794,8 @@ class RustGame(GameBackend):
         state["min_select"] = count
         state["max_select"] = count
         state["can_skip"] = False
-        # Cook's select is cancelable on a ``deck_select_screens`` run (GH #1619).
+        # Cook's select is cancelable on a ``deck_select_screens`` run (GH #1619),
+        # and a reward-screen card removal on a ``reward_screen`` run (GH #2087).
         if getattr(self.rm, "deck_select_cancelable", False):
             state["can_skip"] = True
             state["cancelable"] = True
@@ -1710,7 +1871,7 @@ class RustGame(GameBackend):
             loc = display_maps.loc_id(cid)
             cards.append(
                 {
-                    "index": i,
+                    "index": len(cards) if self._target_convention == "csharp" else i,
                     "id": loc,
                     "name": f"{loc}.title",
                     "description": f"{loc}.description",
@@ -1864,6 +2025,14 @@ class RustGame(GameBackend):
         state["can_skip"] = any(
             a.get("action") == "pick_card_reward" and a.get("idx") is None for a in actions
         )
+        # The C# shape's extra buttons (GH #1608): Driftwood's Reroll, when
+        # the engine offers it (a ``card_reward_reroll`` run). Left out when
+        # there is none, so every other view stays as it was.
+        alts = self._card_reward_alternatives(actions)
+        if alts:
+            state["alternatives"] = [
+                {"index": i, "id": aid, "name": aid.title()} for i, (aid, _) in enumerate(alts)
+            ]
         # A choose screen (HeftyTablet's 3 Rares / Lead Paperweight's 2
         # Colorless — C# ``CardSelectCmd.FromChooseACardScreen(canSkip:
         # true)``) is a ``card_select`` in the C# headless decision
@@ -1876,6 +2045,17 @@ class RustGame(GameBackend):
             state["decision"] = "card_select"
             state["min_select"] = 0 if state["can_skip"] else 1
             state["max_select"] = 1
+
+    def _card_reward_alternatives(
+        self, actions: list[dict[str, Any]] | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """The card reward's alternative buttons the engine offers, as
+        ``(C# OptionId, engine action)`` in ``CardRewardAlternative.Generate``
+        order: Driftwood's ``REROLL`` (GH #1608). Pael's Wing's sacrifice is
+        not listed here (the view never showed it)."""
+        if actions is None:
+            actions = self.rm.available_actions()
+        return [("REROLL", a) for a in actions if a.get("action") == "reroll_card_reward"]
 
     def _fill_bundle_select(self, state: dict[str, Any], bundles_raw: list[list[str]]) -> None:
         """Render a Scroll Boxes bundle pick as the C#-shaped ``bundle_select``
@@ -2393,9 +2573,12 @@ def fill_combat_choice(state: dict[str, Any], pc: dict[str, Any]) -> None:
         )
     state["decision"] = "card_select"
     state["cards"] = cards
-    state["min_select"] = pc.get("min_select", 1)
-    state["max_select"] = pc.get("max_select", 1)
+    # A skippable choice (C# ``FromChooseACardScreen(canSkip: true)``: the
+    # class potions, Discovery, Quasar, Splash) takes no card, so its
+    # minimum is 0, as the C# view says (GH #2141).
     state["can_skip"] = bool(pc.get("can_skip"))
+    state["min_select"] = 0 if state["can_skip"] else pc.get("min_select", 1)
+    state["max_select"] = pc.get("max_select", 1)
     # ``kind`` (e.g. PutBack) lets the UI label the prompt; default to a
     # generic in-combat selection context.
     state["context"] = str(pc.get("kind") or "combat_choice").lower()
@@ -2549,6 +2732,7 @@ def build_combat_view(
     import sts2_rs
 
     wire = sts2_rs.state_to_dict(cs)
+    renames = power_renames(getattr(cs, "game_version", None))
 
     # Legality + targeting per hand position from the legal-action set. Accept
     # both the run backend's ``play_card``/``hand_idx`` shape and the native
@@ -2661,7 +2845,7 @@ def build_combat_view(
                 "max_hp": c["max_hp"],
                 "block": c.get("block", 0),
                 "intents": [_intent(it) for it in c.get("intents", [])],
-                "powers": [_power(p) for p in c.get("powers", [])],
+                "powers": [_power(p, renames) for p in c.get("powers", [])],
                 # AI move-state id — carried so the recompute/"search" path can
                 # rebuild the enemy AI faithfully (sts2-rs-3f3rz); without it the
                 # reconstructed enemy goes passive and every line looks winning.
@@ -2697,7 +2881,7 @@ def build_combat_view(
             "potions": [_owned_entry(p, loc) for p in wp.get("potions", []) if p],
             "deck": [],
         },
-        "player_powers": [_power(p) for p in wp.get("powers", [])],
+        "player_powers": [_power(p, renames) for p in wp.get("powers", [])],
         "enemies": enemies,
         "hand": hand,
         "draw_pile_count": len(deck.get("draw_pile", [])),
@@ -2764,9 +2948,15 @@ def _intent(wire: dict[str, Any]) -> dict[str, Any]:
     was already in the 12 and nothing on the screen said so. Forwarded
     verbatim from the engine (``hooks::damage_modifier_breakdown``) — never
     re-derived here, which is the same discipline ``damage`` itself follows.
+
+    Only an attack carries ``damage``, as on the C# backend (the host writes
+    it for an ``AttackIntent`` only; DeathBlow is one). A Buff's or Debuff's
+    ``amount`` is the power amount: as ``damage`` the board drew it under the
+    buff icon and the coach read it as "attack 2" (GH #1210, Soul Fysh's Fade).
     """
-    out: dict[str, Any] = {"type": wire.get("kind", "Unknown")}
-    base = wire.get("amount")
+    kind = wire.get("kind", "Unknown")
+    out: dict[str, Any] = {"type": kind}
+    base = wire.get("amount") if kind in ("Attack", "DeathBlow") else None
     if base is not None:
         # `effective_amount` is absent on producers predating it; fall back to
         # the base rather than dropping the telegraph entirely.
@@ -2797,12 +2987,38 @@ def _top_level_osty(wire: dict[str, Any] | None) -> dict[str, Any] | None:
     return wire
 
 
-def _power(wire: dict[str, Any]) -> dict[str, Any]:
+#: Engine power ids a later C# build renamed: ``{engine id: (first build,
+#: C# id)}``. v0.113.0 renamed ``AmbergrisPower`` to ``ExtraTurnPower``
+#: (The Hanged Man and the Ambergris potion apply it). The engine keeps
+#: ``AMBERGRIS`` on every build, so the view shows the build's own name.
+#: The readers map it back (``sts2_hint.adapter.POWER_ID_ALIASES``,
+#: ``sts2_wire::state_dict::POWER_NAME_ALIASES``).
+POWER_RENAMES: dict[str, tuple[str, str]] = {"AMBERGRIS": ("v0.113.0", "EXTRA_TURN")}
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in version.lstrip("v").split(".")[:3])
+
+
+def power_renames(game_version: str | None) -> dict[str, str]:
+    """The :data:`POWER_RENAMES` in force on ``game_version`` (engine id -> C# id)."""
+    if not game_version:
+        return {}
+    have = _version_key(game_version)
+    return {
+        engine: cs_id
+        for engine, (since, cs_id) in POWER_RENAMES.items()
+        if have >= _version_key(since)
+    }
+
+
+def _power(wire: dict[str, Any], renames: dict[str, str] | None = None) -> dict[str, Any]:
     # ``display_amount`` is the player-facing value for Counter powers (e.g.
     # Slow shows SlowAmount*10 while ``amount`` stays at the stack count).
     # Fall back to ``amount`` when the engine doesn't emit a separate value.
     amount = wire.get("amount", 0)
     raw_name = wire.get("name", "")
+    raw_name = (renames or {}).get(raw_name, raw_name)
     return {
         "name": display_maps.power_title(raw_name),
         # Carry the engine registry id (the power's python_name, e.g.

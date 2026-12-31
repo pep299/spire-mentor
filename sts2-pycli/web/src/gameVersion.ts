@@ -2,7 +2,8 @@
  * Which game build a run plays (GH #801).
  *
  * The engine runs the stable v0.107.1 content or a later beta (v0.111.0,
- * v0.113.0 — the build that adds the Fool). The
+ * v0.113.0 — the build that adds the Fool, v0.114.0 — its rework,
+ * v0.115.0 — its melodies). The
  * server advertises what it can run in `GET /api/capabilities`
  * (`game_versions` / `default_game_version`); the launcher sends the pick as
  * `game_version` on start / start-faithful / import-state.
@@ -28,6 +29,8 @@ const LABELS: Record<string, string> = {
   "v0.107.1": t("v0.107.1 (previous stable)"),
   "v0.111.0": t("v0.111 (stable)"),
   "v0.113.0": t("v0.113.0 (beta, + the Fool)"),
+  "v0.114.0": t("v0.114.0 (beta, Fool rework)"),
+  "v0.115.0": t("v0.115.0 (beta, Fool melodies)"),
 };
 
 /** Builds the version pickers no longer offer (GH #1572): Steam stopped
@@ -127,4 +130,15 @@ export function localizedPublicPath(
  *  only when there is none to name (the C# backend runs its process's one). */
 export function gameVersionBody(v: string | null | undefined): { game_version?: string } {
   return v ? { game_version: v } : {};
+}
+
+/** Whether build `v` ("vMAJOR.MINOR.PATCH") is `min` or later. A string that
+ *  is no build is never. */
+export function gameVersionAtLeast(v: string, min: string): boolean {
+  const parse = (s: string) => /^v(\d+)\.(\d+)\.(\d+)$/.exec(s)?.slice(1).map(Number) ?? null;
+  const a = parse(v);
+  const b = parse(min);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return true;
 }

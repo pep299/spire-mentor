@@ -6,10 +6,12 @@ import hashlib
 import io
 import json
 import random
+import sys
 
 import pytest
 from spire_bench import season as season_mod
-from spire_bench.client import SpireBench, VecEnv
+from spire_bench import site as bench_site
+from spire_bench.client import SpireBench, VecEnv, random_action
 from spire_bench.gateway import Config
 from spire_bench.leaderboard import build, judge
 from spire_bench.season import (
@@ -23,7 +25,7 @@ from spire_bench.season import (
     season_id,
 )
 from spire_bench.verify import _against_commitment
-from test_spire_bench_gateway import TOKENS, _play_out, gateway
+from test_spire_bench_gateway import TOKENS, gateway
 
 LIMITS = {"decision_deadline": 600.0, "run_deadline": 3600.0, "max_invalid": 20}
 RANDOMNESS = hashlib.sha256(b"round").digest()
@@ -133,10 +135,58 @@ def test_the_reveal_counts_each_agents_episodes_from_the_gateway_index(tmp_path)
         episode_counts(tmp_path)
 
 
+def test_a_season_may_fix_how_many_episodes_an_agent_plays():
+    fixed, _ = make_commitment("s", "chain", 1000, "v0.111.0", LIMITS, engine="e" * 64, episodes=3)
+    assert fixed["episodes"] == 3
+    # A season that fixes none says nothing, so its id is what it was.
+    assert "episodes" not in _commit()[0]
+    with pytest.raises(SeasonError, match="at least one"):
+        make_commitment("s", "chain", 1000, "v0.111.0", LIMITS, engine="e" * 64, episodes=0)
+
+    def played(agent: str, n: int, character: str = "Regent", first: int = 0) -> list[dict]:
+        return [
+            {
+                "agent_id": agent,
+                "episode_no": first + i,
+                "ok": True,
+                "status": "won",
+                "character": character,
+                "ascension": 10,
+            }
+            for i in range(n)
+        ]
+
+    # The count is per agent and character (and ascension and mode): "both"
+    # finished its Regent entry and stopped its Silent one early.
+    results = played("full", 3) + played("both", 3) + played("both", 2, "Silent", first=3)
+    started = {"full": 3, "both": 5}
+    rows, flagged = judge(results, started, 3)
+    assert flagged == {"both: Silent A10": ["started 2 of the season's 3 episodes"]}
+    assert [(r["agent_id"], r["character"], r["finished"]) for r in rows] == [
+        ("both", "Regent", 3),
+        ("full", "Regent", 3),
+    ]
+    # A season without a count scores whatever an agent started.
+    rows, flagged = judge(results, started)
+    assert flagged == {} and len(rows) == 3
+
+
 def test_a_header_must_run_under_the_committed_parameters():
     commitment, _ = _commit()
-    header = {"game_version": "v0.111.0", "engine_hash": "e" * 64, "limits": dict(LIMITS)}
+    header = {
+        "game_version": "v0.111.0",
+        "engine_hash": "e" * 64,
+        "view_version": commitment["view_version"],
+        "limits": dict(LIMITS),
+    }
     assert _against_commitment(header, commitment) is None
+    # The view is frozen for the season: another version, or none, is refused.
+    assert "view_version" in _against_commitment({**header, "view_version": "9.9"}, commitment)
+    unversioned = {k: v for k, v in header.items() if k != "view_version"}
+    assert "view_version" in _against_commitment(unversioned, commitment)
+    # A season committed before the view had a version names none and checks none.
+    old_season = {k: v for k, v in commitment.items() if k != "view_version"}
+    assert _against_commitment(unversioned, old_season) is None
     assert _against_commitment({**header, "game_version": "v0.113.0"}, commitment)
     assert _against_commitment({**header, "engine_hash": "f" * 64}, commitment)
     looser = {**header, "limits": {**LIMITS, "decision_deadline": 6000.0}}
@@ -145,14 +195,39 @@ def test_a_header_must_run_under_the_committed_parameters():
 
 # ── end to end: commit → season server → bots → reveal → leaderboard ────────
 
+# The season test's own limits: three refused actions end an episode.
+E2E_LIMITS = {**LIMITS, "max_invalid": 3}
+# Real decisions each episode plays before it gives up.
+REAL_STEPS = 3
+
+
+def _play_briefly(env: VecEnv, rnd: random.Random) -> None:
+    """A few real decisions per episode, then refused actions until it is lost.
+
+    This keeps the host work small and fixed (GH #1973). A random bot playing
+    to the end takes 60 to several hundred decisions, and each one waits
+    through several of the host's 1 ms polling sleeps. The test replays every
+    episode two or three times, so full games cost it 48 s on an idle box and
+    over 600 s under gate load. `test_spire_bench_gateway` plays to the end.
+    """
+    obs = env.observations()
+    for _ in range(REAL_STEPS):
+        obs = env.step([random_action(o, rnd) if o else None for o in obs])
+    for _ in range(E2E_LIMITS["max_invalid"]):
+        obs = env.step([{"action": "no_such_action"} if o else None for o in obs])
+    assert env.all_done()
+
 
 @pytest.mark.oracle
-def test_a_season_runs_from_commitment_to_a_verified_leaderboard(tmp_path):
+def test_a_season_runs_from_commitment_to_a_verified_leaderboard(tmp_path, monkeypatch):
     import sts2_client
 
+    # A host that stops answering fails the step that waits on it, well
+    # before pytest-timeout, instead of after 300 s per reply (GH #1973).
+    monkeypatch.setenv(sts2_client.REPLY_TIMEOUT_ENV, "120")
     sdir = tmp_path / "season"
     sdir.mkdir()
-    commitment, k = make_commitment("s-e2e", "chain", 1000, sts2_client.GAME_VERSION, LIMITS)
+    commitment, k = make_commitment("s-e2e", "chain", 1000, sts2_client.GAME_VERSION, E2E_LIMITS)
     (sdir / "K.secret").write_text(k.hex() + "\n", encoding="utf-8")
     (sdir / "commitment.json").write_text(json.dumps(commitment), encoding="utf-8")
     bench_json = tmp_path / "bench.json"
@@ -167,33 +242,58 @@ def test_a_season_runs_from_commitment_to_a_verified_leaderboard(tmp_path):
         encoding="utf-8",
     )
     config = Config.load(bench_json)
-    assert config.season_id == season_id(commitment) and config.limits.max_invalid == 20
+    assert config.season_id == season_id(commitment) and config.limits.max_invalid == 3
 
     with gateway(tmp_path, config=config) as (url, _):
         receipts = {}
-        for token, n in (("tok-alpha", 2), ("tok-beta", 2)):
+        for token, n in (("tok-alpha", 1), ("tok-beta", 2)):
             bench = SpireBench(url, token)
             assert bench.info()["season_id"] == config.season_id
             env = VecEnv(bench, "Silent", 0, n)
             env.reset()
-            _play_out(env, random.Random(n))
+            _play_briefly(env, random.Random(n))
+            assert {s["outcome"]["reason"] for s in env.states} == {"invalid_actions"}
             receipts |= env.receipts()
+        # The site's live standings are the gateway's open endpoints.
+        live = bench_site.live_scores(url, commitment)
+        assert {r["agent_id"]: r["finished"] for r in live} == {"alpha": 1, "beta": 2}
+        with pytest.raises(bench_site.SiteError, match="another season"):
+            bench_site.live_scores(url, {**commitment, "season": "another"})
+        pages = bench_site.write_season(
+            tmp_path / "pages", bench_site.make_board(commitment, live, bench_site.LIVE)
+        )
+        assert "Live, not verified." in (pages / "index.html").read_text(encoding="utf-8")
 
     transcripts = sorted((tmp_path / "state" / "transcripts").glob("*.jsonl"))
-    assert len(transcripts) == 4
+    assert len(transcripts) == 3
     reveal = tmp_path / "reveal.json"
     counts = episode_counts(tmp_path / "state")
-    assert counts == {"alpha": 2, "beta": 2}
+    assert counts == {"alpha": 1, "beta": 2}
     reveal.write_text(json.dumps(make_reveal(commitment, k, RANDOMNESS, counts)), encoding="utf-8")
 
     site = tmp_path / "site"
     board = build(reveal, site, transcripts)
-    assert {r["agent_id"]: r["finished"] for r in board["scores"]} == {"alpha": 2, "beta": 2}
+    assert {r["agent_id"]: r["finished"] for r in board["scores"]} == {"alpha": 1, "beta": 2}
     assert board["not_scored"] == {}
     assert {e["episode_id"]: e["fingerprint"] for e in board["episodes"]} == receipts
     page = (site / "index.html").read_text(encoding="utf-8")
     assert "s-e2e" in page and "alpha" in page
     assert {p.name for p in site.iterdir()} >= {"index.html", "leaderboard.json", "reveal.json"}
+
+    # The season's public pages from the verified board: each entry's episodes
+    # carry the receipts the agents hold.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["bench-site", str(tmp_path / "pages"), "--leaderboard", str(site / "leaderboard.json")],
+    )
+    assert bench_site.main() == 0
+    assert "Verified." in (pages / "index.html").read_text(encoding="utf-8")
+    beta = (pages / "entries" / "beta.html").read_text(encoding="utf-8")
+    mine = {eid: fp for eid, fp in receipts.items() if eid.startswith("SB-beta-")}
+    assert len(mine) == 2
+    assert all(eid in beta and fp in beta for eid, fp in mine.items())
+    assert not any(eid in beta for eid in receipts if eid not in mine)
 
     # Leaving out beta's last episode keeps beta off the board.
     kept = [t for t in transcripts if t.name != "SB-beta-000001.jsonl"]

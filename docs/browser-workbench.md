@@ -355,6 +355,19 @@ makes EVERY decision of the run, fights included, with no search. Plan:
   character (one of the five), v0.111.0, act 1 rolled, potion swap on,
   ascension default 10. The run
   identity carries `e2e_setup` through saves, persists and run logs.
+- **Dread.** `start-faithful {e2e: true, game_mode: "dread"}` starts a Dread
+  run for Ironclad only, on v0.114.0 at ascension 10, played by a net of its
+  own (`e2e::E2E_DREAD_FILE`, a fine-tune of the all-character net on Dread
+  runs; `docs/experiments/2026-12-05-e2e-dread-ironclad.md`). The engine
+  picks a run's student from its character and mode (`e2e::file_for_run`,
+  `build_for_run`); `load_e2e` puts a v0.114.0 net whose header says
+  `game_mode: "dread"` in the Dread slot and any other v0.114.0 net in the
+  Fool's. The worker fetches the Dread file only for such a run (the start
+  body's `game_mode`, or a 424 that names the file). No student plays
+  another character's Dread run or a Blitz run: 400. The launcher offers
+  Dread on v0.113.0 and v0.114.0, and its Watch button in Dread only with
+  Instinct and Ironclad. A hand-played Dread Ironclad run on v0.114.0 can
+  take the same net as its advisor.
 - **Net, on demand.** ~21 MB. The worker fetches `/e2e/<file>` only when a call
   selects the brain (or the engine answers 424 for a restored run, retried
   once): not at boot, not in "Download for offline". The static build copies
@@ -528,6 +541,37 @@ below A10 that the net trained at A10. Design:
   the sampled rate on `1SNVTCEXKR0Q` must fall in [4.6%, 12.0%], the Wilson
   interval of the Python `ppo.e2e.solve` d1250 rate (15/200). That reference
   predates the d2500 avg5 (2026-11-08) and d5250 (2026-11-13) nets and needs re-measuring.
+
+## Pathing trainer (`/pathing.html`)
+
+Drills for the act-1 map: the whole act is shown at its start (after Neow)
+with the run's HP, gold, relics, potions and deck, and you either pick the
+best of three plans or draw your own up to the boss. Linked from the top bar
+(🗺️ Pathing trainer). Three self-chosen levels: Pro (Instinct as is),
+Intermediate and Beginner (Instinct with 7% / 10% random combat moves). The
+page shows each level's measured full-run win rate. Design:
+`docs/superpowers/specs/2026-11-09-workbench-pathing-trainer-design.md`.
+
+- **No engine in the page.** Everything comes from a static drill bank,
+  `web/public/pathing/bank-v1.json`, built offline by
+  `python/pathing_bank.py` (maps → stage A: every path, 8 CRN rollouts per
+  level → shortlist → stage B: 12 fresh re-deals → `build`). A rollout plays
+  act 1 only; it scores 0 for an act-1 death, else the level's calibrated
+  win chance of the net's value at the first act-2 decision.
+- **Re-planning is part of the plan.** Every rollout follows the drawn path
+  but bails toward the nearest rest site when HP is under half and the next
+  elite comes before the next rest; the feedback reports how often a plan had
+  to bail.
+- **Correct = within noise.** A drawn plan within 2 paired SE of the best
+  counts as right; pick-3 triples need a 2 SE gap between the best and the
+  near miss. Wrong answers get rule tags (elites, rest before the first
+  elite, late hallway fights, rests, shops, ? rooms, exits) taken from the
+  feature differences that explain the gap, weighted by fitted room values.
+- **Sessions** are 10 spots; history lives in `localStorage`
+  (`sts2.pathing.v1`) and missed maps and tags come back more often.
+- `MapView`'s `fitAll` prop draws the whole act on the sheet (denser
+  lattice, fitted to width and height, no Proceed banner); `routes` overlays
+  the colored plans.
 
 ## Persistence
 

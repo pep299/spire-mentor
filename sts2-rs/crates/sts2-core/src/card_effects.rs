@@ -678,6 +678,20 @@ pub fn apply_truncated_zero_power_to_player(state: &mut CombatState, kind: Power
 /// player's own Frail does not. The teammate's powers are not simulated, so
 /// their Frail is not either. Returns the block gained.
 pub fn gain_block_ally(state: &mut CombatState, ally: u8, base: i32) -> i32 {
+    // C# `CreatureCmd.GainBlock` returns 0 before any hook once the combat
+    // `IsOverOrEnding` or the creature `IsDead` (v0.114.0 CreatureCmd.cs:
+    // 874-881, v0.111.0 :668-677): the teammate twin of the player guard in
+    // `gain_block_player_with_props` (GH #2076) and the monster one in
+    // `hooks::gain_block_creature` (GH #2047). GH #2079.
+    if state.is_over
+        || crate::combat_loop::enemy_side_is_ending(state)
+        || state
+            .allies
+            .get(usize::from(ally))
+            .is_none_or(|a| a.current_hp <= 0)
+    {
+        return 0;
+    }
     let ctx = BlockCtx {
         target: CreatureRef::Ally(ally),
         props: ValueProps::MOVE,
@@ -704,6 +718,16 @@ pub fn gain_block_player_unpowered(state: &mut CombatState, base: i32) -> i32 {
 /// Shared body for player block gain. `props` selects whether the block is
 /// `Move` (powered → Frail's 0.75× applies) or `Unpowered` (Frail-exempt).
 pub fn gain_block_player_with_props(state: &mut CombatState, base: i32, props: ValueProps) -> i32 {
+    // C# `CreatureCmd.GainBlock` returns 0 before any hook once the combat
+    // `IsOverOrEnding` or the creature `IsDead` (v0.114.0 CreatureCmd.cs:
+    // 874-881, v0.111.0 :668-677): the second grant of a play whose first one
+    // killed the last enemy (Juggernaut) gains nothing (GH #2076; the monster
+    // side is `hooks::gain_block_creature`, GH #2047). The player-HP half of
+    // `combat_is_ending` is left out, as in `PowerCmd.Apply`'s guard: a player
+    // at 0 HP may still be saved by a death-prevention relic.
+    if state.is_over || crate::combat_loop::enemy_side_is_ending(state) {
+        return 0;
+    }
     // q6bix F-N: thread the originating card (top of the play pile during
     // a card's dispatch) into the block ctx so tag-predicated additive
     // listeners — `FastenPower` (+block on Defend-tagged cards) and the
@@ -1053,6 +1077,13 @@ pub const fn power_kind_is_instanced(kind: PowerKind) -> bool {
             // the freshly-applied instance) are ALREADY per-instance; this
             // aligns the apply path with them. Bead `sts2-rs-nightmare-inst`.
             | PowerKind::Nightmare
+            // v0.113.0 `ShowOffPower.InstanceType => Instanced`: each ShowOff
+            // play (a replayed one too) is its own instance, linked to its
+            // card by `counter` for the fatal-kill `IncreaseAim`. The kill
+            // (`fool::show_off_after_death`) and turn-end removal are already
+            // per instance. Merged, four replays read as one SHOW_OFF 8 where
+            // C# holds four SHOW_OFF 2 (Fool parity seed 215).
+            | PowerKind::ShowOff
     )
 }
 
@@ -1551,6 +1582,7 @@ fn apply_power_to_creature_inner(
         PowerAmountObserverPhase::After,
         cardless,
     );
+    fire_lullaby_after_applied(state, target_uid, kind);
     fire_after_power_applied(state, target_uid, kind, amount);
     // Bead `sts2-rs-ig66w`: monster-power AfterApplied dispatch fires
     // only on the FRESH-install path (C# `HungerPower`/`GraspPower` are
@@ -2042,16 +2074,23 @@ enum PowerAmountObserverPhase {
     After,
 }
 
+/// v0.113.0 `LullabyPower.AfterApplied`, on the fresh-install branches only:
+/// `PowerCmd.Apply` runs `AfterApplied` only for a new instance
+/// (PowerCmd.cs:159); a stack onto a live Lullaby runs `ModifyAmount` alone
+/// (PowerCmd.cs:81-91, 220-275), so it does not latch the turn's proc
+/// (GH #2052).
+fn fire_lullaby_after_applied(state: &mut CombatState, target_uid: CreatureUid, kind: PowerKind) {
+    if kind == PowerKind::Lullaby && state.player.creature_uid == Some(target_uid) {
+        crate::fool::lullaby_after_applied(state);
+    }
+}
+
 fn fire_after_power_applied(
     state: &mut CombatState,
     target_uid: CreatureUid,
     kind: PowerKind,
     delta: i32,
 ) {
-    // v0.113.0 `LullabyPower.AfterApplied`.
-    if kind == PowerKind::Lullaby && state.player.creature_uid == Some(target_uid) {
-        crate::fool::lullaby_after_applied(state);
-    }
     let target_ref = if state.player.creature_uid.map(|u| u.0) == Some(target_uid.0) {
         hooks::CreatureRef::Player
     } else {
@@ -2086,10 +2125,6 @@ fn fire_after_power_applied_with(
     delta: i32,
     applier: Option<CreatureUid>,
 ) {
-    // v0.113.0 `LullabyPower.AfterApplied`.
-    if kind == PowerKind::Lullaby && state.player.creature_uid == Some(target_uid) {
-        crate::fool::lullaby_after_applied(state);
-    }
     let target_ref = if state.player.creature_uid.map(|u| u.0) == Some(target_uid.0) {
         hooks::CreatureRef::Player
     } else {
@@ -2271,23 +2306,11 @@ fn apply_power_to_creature_with_applier_inner(
     // the stored applier reference (mirrors Python's
     // `PowerInstance.applier` re-binding when an already-stacked power
     // receives a fresh `apply_power` call).
-    // Perf 2026-07-04: same O(1) absence gate as
-    // `existing_power_uid_unioned` — a `present_kinds` miss proves the
-    // merge scan finds nothing.
-    let existing_uid = if state.powers.present_kinds().contains(kind) {
-        state.creatures[creature_idx]
-            .powers
-            .iter()
-            .copied()
-            .find(|uid| {
-                state
-                    .powers
-                    .get_by_id(uid.0)
-                    .is_some_and(|p| p.kind == kind)
-            })
-    } else {
-        None
-    };
+    // The mirror+legacy union, as `apply_power_to_creature` merges: an
+    // enemy-applied Frail on the player's legacy list takes Dread You Are
+    // Mine's Frail as a stack, not a second instance (Dread Ironclad v0.114.0
+    // 2102).
+    let existing_uid = existing_power_uid_unioned(state, creature_idx, target_uid, kind);
     if let Some(uid) = existing_uid {
         let mut remove_pid = None;
         if let Some(pow) = state.powers.get_mut_by_id(uid.0) {
@@ -2349,6 +2372,7 @@ fn apply_power_to_creature_with_applier_inner(
         PowerAmountObserverPhase::After,
         cardless,
     );
+    fire_lullaby_after_applied(state, target_uid, kind);
     fire_after_power_applied_with(state, target_uid, kind, amount, applier);
     // Bead `sts2-rs-ig66w`: parallel AfterApplied dispatch for the
     // `_with_applier` surface. Threads the applier through to the
@@ -2408,17 +2432,43 @@ pub fn should_owner_death_trigger_fatal_after_doom_batch(
     })
 }
 
+/// v0.115.0 `ShowOffPower.CountsAsKill(target)`: a Minion's death counts,
+/// an Illusion's does not.
+///
+/// [decompiled C# omitted — see the cited path]
+#[must_use]
+pub fn show_off_counts_as_kill(state: &CombatState, target: CreatureUid) -> bool {
+    fatal_with_minion(state, target, |_| false, true)
+        && !crate::creature_by_id(&state.creatures, target.0).is_some_and(|c| {
+            c.powers.iter().any(|pu| {
+                state
+                    .powers
+                    .get_by_id(pu.0)
+                    .is_some_and(|p| p.kind == PowerKind::Illusion)
+            })
+        })
+}
+
 fn fatal_with(
     state: &CombatState,
     target: CreatureUid,
     dies_with_it: impl Fn(&crate::Creature) -> bool,
+) -> bool {
+    fatal_with_minion(state, target, dies_with_it, false)
+}
+
+fn fatal_with_minion(
+    state: &CombatState,
+    target: CreatureUid,
+    dies_with_it: impl Fn(&crate::Creature) -> bool,
+    minion_counts: bool,
 ) -> bool {
     let Some(creature) = state.creatures.iter().find(|c| c.id == target.0) else {
         return true;
     };
     creature.powers.iter().all(|pu| {
         state.powers.get_by_id(pu.0).is_none_or(|p| match p.kind {
-            PowerKind::Minion => false,
+            PowerKind::Minion => minion_counts,
             PowerKind::Reattach => all_other_segments_dead(state, target, &dies_with_it),
             _ => true,
         })
@@ -3160,7 +3210,19 @@ pub fn spawn_card_into_pile(
 /// instances it downgraded and `AfterRemoved` re-upgrades only those; a
 /// clone of a downgraded card (Anger's copy, Juggling, Dual Wield) inherits
 /// the downgraded level but is not in that list, so it stays downgraded.
-pub fn stamp_generated_in_combat(card: &mut crate::cards::Card) {
+///
+/// A card generated into a pile is never a dupe from v0.113.1 on: a dupe
+/// (HistoryCourse's `CreateDupe`) only ever sits on Play, and
+/// `CardModel.CreateClone` run on one clones its `DupeOf` instead (v0.113.1
+/// CardModel.cs:2384-2390, v0.114.0 :2402-2408), so the copy Anger, Adaptive
+/// Strike, Undeath, Music Box, Juggling or Burning Sticks makes of a dupe is an
+/// ordinary card. v0.111.0 clones `this` (CardModel.cs:2182-2194), so the copy
+/// keeps `IsDupe` there (GH #2041).
+pub fn stamp_generated_in_combat(card: &mut crate::cards::Card, version: crate::GameVersion) {
+    if version >= crate::GameVersion::V0_113_0 && card.combat_var(crate::cards::VarKey::IsDupe) != 0
+    {
+        card.combat_vars.zero(crate::cards::VarKey::IsDupe);
+    }
     // A clone keeps its `GENERATED_AS_CLONE` mark (C# `IsClone`).
     if !card.is_clone() {
         card.set_combat_var(
@@ -3196,7 +3258,7 @@ pub fn spawn_card_into_pile_with_origin(
     card.uid = uid;
     // C# `CardModel.DeckVersion == null` for combat-generated cards — the
     // marker deck-scoped pickers (ThievingHopper steal) filter on.
-    stamp_generated_in_combat(card);
+    stamp_generated_in_combat(card, version);
     // v0.111.0 values for a card minted on a v0.107.1-only path (GH #793).
     card.normalize_for_version(version);
     // C# `CardPileCmd.Add` hand-cap redirect (`CardPileCmd.cs:420-424`):
@@ -3260,11 +3322,22 @@ pub fn spawn_card_into_draw_pile_random(
     card: crate::cards::Card,
 ) -> CardUid {
     let added_by_player = !state.player.play.is_empty();
+    spawn_card_into_draw_pile_random_with_origin(state, card, added_by_player)
+}
+
+/// As [`spawn_card_into_draw_pile_random`], with an explicit
+/// `added_by_player` (C# `creator != null`) instead of the play-pile
+/// heuristic.
+pub fn spawn_card_into_draw_pile_random_with_origin(
+    state: &mut CombatState,
+    card: crate::cards::Card,
+    added_by_player: bool,
+) -> CardUid {
     let raw = u32::try_from(state.cards.len() + 1).expect("cards arena fits in u32");
     let uid = CardUid::new(raw).expect("non-zero uid");
     let mut card = card;
     card.uid = uid;
-    stamp_generated_in_combat(&mut card);
+    stamp_generated_in_combat(&mut card, state.game_version);
     // v0.111.0 values for a card minted on a v0.107.1-only path (GH #793).
     card.normalize_for_version(state.game_version);
     state.cards.push(card);
@@ -3298,10 +3371,10 @@ pub fn add_generated_card_to_draw_random(
     }
     // Bead `sts2-rs-09x5n` (F2 `HiddenInfoMode::BeliefDraw`): under a
     // deferred-draw-order pile there is no physical position for a random
-    // index to land in — fold the new uid into the canonical (uid-sorted)
+    // index to land in — fold the new uid into the canonical (content-sorted)
     // unknown segment instead, consuming no RNG.
     if state.player.deferred_draw_order {
-        crate::cards::insert_into_unknown_sorted(&mut state.player, uid);
+        crate::cards::insert_into_unknown_sorted(&mut state.player, &state.cards, uid);
     } else {
         // C# `Rng.Shuffle.NextInt(Count + 1)` — inclusive `[0, len]` (len+1
         // slots, a true append at `idx == len`). The read happens BEFORE the
@@ -4058,7 +4131,7 @@ pub fn spawn_card_into_draw_pile_random_position(
     let mut card = card;
     card.uid = uid;
     // C# `CardModel.DeckVersion == null` marker (see `spawn_card_into_pile`).
-    stamp_generated_in_combat(&mut card);
+    stamp_generated_in_combat(&mut card, state.game_version);
     // C# `CardPileCmd.Add(.., CardPile, ..)` short-circuits with `success=false`
     // BEFORE the `CardPilePosition.Random` shuffle read
     // (`card.Owner.RunState.Rng.Shuffle.NextInt(targetPile.Cards.Count + 1)`,
@@ -4082,7 +4155,7 @@ pub fn spawn_card_into_draw_pile_random_position(
     // Bead `sts2-rs-09x5n` (F2 `HiddenInfoMode::BeliefDraw`): see the
     // matching gate in `spawn_card_into_draw_pile_random` above.
     if state.player.deferred_draw_order {
-        crate::cards::insert_into_unknown_sorted(&mut state.player, uid);
+        crate::cards::insert_into_unknown_sorted(&mut state.player, &state.cards, uid);
     } else {
         let len = state.player.draw.len();
         let idx = state.run_rng.shuffle.next_int(0, len as i32) as usize;
@@ -4128,7 +4201,7 @@ pub fn spawn_card_into_draw_pile_bottom(
     let mut card = card;
     card.uid = uid;
     // C# `CardModel.DeckVersion == null` marker (see `spawn_card_into_pile`).
-    stamp_generated_in_combat(&mut card);
+    stamp_generated_in_combat(&mut card, state.game_version);
     // v0.111.0 values for a card minted on a v0.107.1-only path (GH #793).
     card.normalize_for_version(state.game_version);
     state.cards.push(card);
@@ -4214,7 +4287,7 @@ fn spawn_card_into_hand_inner(
     let mut card = card;
     card.uid = uid;
     // C# `CardModel.DeckVersion == null` marker (see `spawn_card_into_pile`).
-    stamp_generated_in_combat(&mut card);
+    stamp_generated_in_combat(&mut card, state.game_version);
     // v0.111.0 values for a card minted on a v0.107.1-only path (GH #793).
     card.normalize_for_version(state.game_version);
     state.cards.push(card);
@@ -4544,14 +4617,14 @@ pub fn move_card_to_pile(
                 // under a deferred-draw-order pile a raw physical-index
                 // insert would break the pins + sorted-unknown-middle layout
                 // `cards::pop_next_card`'s index arithmetic assumes — fold
-                // the card into the canonical (uid-sorted) unknown segment
+                // the card into the canonical (content-sorted) unknown segment
                 // instead, consuming no RNG (a random position inside an
                 // order-unobserved region is unobservable). Note this branch
                 // reads `combat_card_selection` (a Python-pin shape), NOT
                 // the gh#181 `Shuffle`-stream family — the non-deferred
                 // behavior below stays byte-identical.
                 if state.player.deferred_draw_order {
-                    crate::cards::insert_into_unknown_sorted(&mut state.player, uid);
+                    crate::cards::insert_into_unknown_sorted(&mut state.player, &state.cards, uid);
                 } else {
                     let len = state.player.draw.len();
                     // Inclusive [0, len] — len+1 possible slots (true append).
@@ -4660,6 +4733,49 @@ pub fn transform_card_in_place(
     transform_card_in_pile(state, old_uid, new_card, Some(pile))
 }
 
+/// Hand slots of one batch `CardCmd.Transform(list)` (v0.114.0
+/// `CardCmd.cs:394-446`): each original's `IndexOf` is read AFTER the earlier
+/// originals were removed, in `picks` order; the records are sorted by index
+/// (`PileIndexSort`; .NET's insertion sort keeps ties in pick order for the
+/// short lists here) and each replacement is inserted at its recorded index.
+/// Returns, per insertion, `(index, pick position)`.
+#[must_use]
+pub fn batch_transform_slots(
+    hand: &[CardUid],
+    picks: &[CardUid],
+) -> smallvec::SmallVec<[(usize, usize); 4]> {
+    let mut rest: smallvec::SmallVec<[CardUid; 16]> = hand.iter().copied().collect();
+    let mut recs: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
+    for (k, uid) in picks.iter().enumerate() {
+        if let Some(i) = rest.iter().position(|u| u == uid) {
+            rest.remove(i);
+            recs.push((i, k));
+        }
+    }
+    recs.sort_by_key(|&(i, _)| i);
+    recs
+}
+
+/// Move the replacements `minted[k]` (for `picks[k]`, already swapped in
+/// place) to the slots a batch `CardCmd.Transform(list)` gives them.
+/// `before` is the hand before the first swap. Punch of Joy and Ecstasy
+/// (GH #2042) transform their shuffled Sadness this way.
+pub fn reorder_like_batch_transform(
+    state: &mut CombatState,
+    before: &[CardUid],
+    picks: &[CardUid],
+    minted: &[Option<CardUid>],
+) {
+    let slots = batch_transform_slots(before, picks);
+    let hand = &mut state.player.hand;
+    hand.retain(|u| !minted.contains(&Some(*u)));
+    for (i, k) in slots {
+        if let Some(Some(uid)) = minted.get(k) {
+            hand.insert(i.min(hand.len()), *uid);
+        }
+    }
+}
+
 /// [`transform_card_in_place`] for a card on the Play pile: C#
 /// `CardModel.OnPlayWrapper` runs `CardCmd.Transform(this,
 /// TransformIntoAfterPlay)` before the played card's result move, so the
@@ -4694,7 +4810,7 @@ fn transform_card_in_pile(
     new_card.uid = new_uid;
     // A mid-combat transform's product is a fresh combat-scoped CardModel
     // in C# (the run deck is untouched) — `DeckVersion == null` marker.
-    stamp_generated_in_combat(&mut new_card);
+    stamp_generated_in_combat(&mut new_card, state.game_version);
     // v0.111.0 values for a card minted on a v0.107.1-only path (GH #793).
     new_card.normalize_for_version(state.game_version);
     state.cards.push(new_card);
@@ -4809,7 +4925,8 @@ pub fn upgrade_card_uid(state: &mut CombatState, uid: CardUid) -> bool {
     crate::card_by_uid_mut(&mut state.cards, uid).is_some_and(|c| c.upgrade_for(version))
 }
 
-/// `CardCmd.Downgrade` on an in-combat card: [`Card::downgrade_for`] plus the
+/// Dampen's in-combat reset (`CardCmd.Downgrade` through v0.113,
+/// `CardCmd.RemoveAllUpgrades` from v0.114.0): [`Card::remove_all_upgrades_for`] plus the
 /// keyword storage that lives off the card. C# `CardModel.DowngradeInternal`
 /// resets `_keywords` to the canonical Local set (CardModel.cs:2157 v0.111.0,
 /// :2144 v0.107.1), so a Sly that Master Planner applied with
@@ -4825,7 +4942,9 @@ pub fn downgrade_card_in_combat(state: &mut CombatState, uid: CardUid) -> bool {
     let Some(card) = crate::card_by_uid_mut(&mut state.cards, uid) else {
         return false;
     };
-    if !card.downgrade_for(version) {
+    // Dampen: `CardCmd.RemoveAllUpgrades` from v0.114.0 (DampenPower.cs:35),
+    // `Downgrade` before it, both a full reset there.
+    if !card.remove_all_upgrades_for(version) {
         return false;
     }
     // v0.113 keeps keywords added from outside across the downgrade
@@ -6446,8 +6565,9 @@ pub fn route_generated_into_hand(state: &mut CombatState, uids: &[CardUid]) {
         // A generated card has no `DeckVersion`: Thieving Hopper never steals
         // it (loadout Regent 1255 v0.107.1: Rust stole an Orange Dough Mind
         // Blast instead of a deck card).
+        let version = state.game_version;
         if let Some(card) = state.cards.get_mut(uid.0.get() as usize - 1) {
-            stamp_generated_in_combat(card);
+            stamp_generated_in_combat(card, version);
         }
         let pile = if combat_pile_add_blocked(state) {
             // `CardPileCmd.Add` fails once the combat is ending.
@@ -6904,6 +7024,21 @@ mod tests {
         );
     }
 
+    /// v0.113.0 `ShowOffPower` is Instanced: two applications leave two
+    /// instances (a replayed ShowOff), not one merged stack.
+    #[test]
+    fn apply_instanced_show_off_does_not_merge() {
+        assert!(power_kind_is_instanced(PowerKind::ShowOff));
+        let (mut state, uid) = fresh_state_with_one_enemy();
+        apply_power_to_enemy(&mut state, uid, PowerKind::ShowOff, 2);
+        apply_power_to_enemy(&mut state, uid, PowerKind::ShowOff, 2);
+        assert_eq!(state.powers.len(), 2, "two SHOW_OFF 2, not one SHOW_OFF 4");
+        assert!(state
+            .powers
+            .iter()
+            .all(|p| p.kind == PowerKind::ShowOff && p.amount == 2));
+    }
+
     /// The general `apply_power_to_creature` path stays alive-gated: Rust
     /// retains corpses past C#'s cleanup, so a blanket relaxation over-applies
     /// (Regent full sweep: +14 divergent). Only the synchronous killing-blow
@@ -7143,6 +7278,23 @@ mod tests {
         );
     }
 
+    /// GH #2076: C# `CreatureCmd.GainBlock` returns 0 once the combat
+    /// `IsOverOrEnding` (v0.114.0 CreatureCmd.cs:874-877): a second block
+    /// grant in the play that killed the last enemy (Juggernaut off the first
+    /// grant) gains nothing, Move and Unpowered alike.
+    #[test]
+    fn player_gains_no_block_once_the_combat_is_ending() {
+        let (mut state, uid) = fresh_state_with_one_enemy();
+        state.init_player_creature();
+        assert_eq!(gain_block_player(&mut state, 5), 5);
+        crate::creature_by_id_mut(&mut state.creatures, uid.0)
+            .expect("enemy")
+            .current_hp = 0;
+        assert_eq!(gain_block_player(&mut state, 5), 0);
+        assert_eq!(gain_block_player_unpowered(&mut state, 5), 0);
+        assert_eq!(state.player.block, 5);
+    }
+
     #[test]
     fn apply_power_stacking_saturates_at_i32_max() {
         let (mut state, uid) = fresh_state_with_one_enemy();
@@ -7246,6 +7398,34 @@ mod tests {
             "Strength(0) must be removed via the applier path too"
         );
         assert!(state.creatures[0].powers.is_empty());
+    }
+
+    /// The applier path stacks onto a player power on the LEGACY list too
+    /// (`existing_power_uid_unioned`), as `apply_power_to_creature` does:
+    /// Dread Ironclad v0.114.0 2102, You Are Mine's Frail 3 landed as a second
+    /// Frail next to Tongue Lash's Frail 2 (C# one Frail 5).
+    #[test]
+    fn with_applier_stacks_onto_a_legacy_player_power() {
+        let (mut state, _enemy) = fresh_state_with_one_enemy();
+        let player = state.init_player_creature();
+        let pid = NonZeroU32::new(9_901).expect("nz");
+        state.powers.push(crate::Power {
+            id: pid,
+            kind: PowerKind::Frail,
+            amount: 2,
+            counter: 0,
+            applier: None,
+            skip_next_tick: false,
+        });
+        state.player.powers.push(crate::PowerUid(pid));
+        apply_power_to_creature_with_applier(&mut state, player, PowerKind::Frail, 3, None);
+        let frails: Vec<i32> = state
+            .powers
+            .iter()
+            .filter(|p| p.kind == PowerKind::Frail)
+            .map(|p| p.amount)
+            .collect();
+        assert_eq!(frails, [5], "one stacked Frail");
     }
 
     /// q6bix F-D guard: a positive stack that nets to a NON-zero result
@@ -8504,7 +8684,7 @@ mod tests {
     /// Bead `sts2-rs-09x5n` (F2 `HiddenInfoMode::BeliefDraw`): the
     /// Draw+random_position branch must respect the deferred-draw-order
     /// layout invariant (pins at their declared slots, unknown middle
-    /// uid-sorted) instead of inserting at a raw physical index that
+    /// canonically sorted) instead of inserting at a raw physical index that
     /// could land INSIDE the pinned_top block or break the sorted
     /// middle — and it must consume NO RNG (a random position inside an
     /// order-unobserved region is unobservable).
@@ -8531,7 +8711,7 @@ mod tests {
         // (what belief_root / a flag-gated shuffle would have produced).
         state.player.deferred_draw_order = true;
         let mut setup_rng = crate::dotnet_rng::Rng::new(1);
-        crate::cards::shuffle(&mut state.player, &mut setup_rng);
+        crate::cards::shuffle(&mut state.player, &state.cards, &mut setup_rng);
 
         let u = spawn_card_into_pile(
             &mut state,
@@ -8559,8 +8739,8 @@ mod tests {
         let middle = &state.player.draw[1..state.player.draw.len() - 1];
         assert!(middle.contains(&u), "moved card landed in the middle");
         assert!(
-            middle.windows(2).all(|w| w[0] < w[1]),
-            "unknown middle must stay uid-sorted after the insert: {middle:?}"
+            crate::blindfold::unknown_middle_is_canonical(&state.player, &state.cards),
+            "unknown middle must stay canonical after the insert: {middle:?}"
         );
 
         // pop_next_card drains the whole pile without panicking, pins in

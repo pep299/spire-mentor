@@ -15,6 +15,8 @@ from typing import Any
 
 import sts2_client
 
+from spire_bench.protocol import VIEW_VERSION
+
 # The host refuses every other command in referee mode; the gateway only ever
 # sends these.
 _ALLOWED = {"start_run", "action", "quit"}
@@ -51,10 +53,20 @@ class WorkerError(RuntimeError):
 class RefereeWorker:
     """An async handle on one referee host process."""
 
+    #: Seconds ``close`` waits for the host to exit after ``quit``, for it to
+    #: be reaped after a kill, and for the stderr drain to finish. Every wait
+    #: in ``close`` is bounded: it runs in ``finally`` blocks, where a hang
+    #: would hide the error that got there (GH #1973).
+    QUIT_WAIT = 10.0
+    KILL_WAIT = 10.0
+    STDERR_WAIT = 5.0
+
     def __init__(self, proc: asyncio.subprocess.Process, reply_timeout: float) -> None:
         self._proc = proc
         self._timeout = reply_timeout
         self.world_errors = 0
+        #: The host's .NET runtime version (its ready line), or None.
+        self.runtime: str | None = None
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
     @classmethod
@@ -73,10 +85,21 @@ class RefereeWorker:
             limit=64 * 1024 * 1024,
         )
         worker = cls(proc, reply_timeout or sts2_client.reply_timeout())
-        ready = await worker._read()
+        try:
+            ready = await worker._read()
+        except WorkerError:
+            # A host that never said ready is still running: stop it.
+            await worker.close()
+            raise
         if ready.get("type") != "ready" or ready.get("referee") is not True:
             await worker.close()
             raise WorkerError(f"host did not start in referee mode: {ready}", "start")
+        if ready.get("view_version") != VIEW_VERSION:
+            await worker.close()
+            raise WorkerError(
+                f"host speaks view {ready.get('view_version')}, this code {VIEW_VERSION}", "start"
+            )
+        worker.runtime = ready.get("runtime")
         return worker
 
     async def _drain_stderr(self) -> None:
@@ -87,6 +110,14 @@ class RefereeWorker:
                 self.world_errors += 1
 
     async def _read(self) -> dict[str, Any]:
+        return (await self._read_raw())[0]
+
+    async def _read_raw(self) -> tuple[dict[str, Any], bytes]:
+        """The host's next reply, parsed, and the line it came in (stripped).
+
+        The line is what protocol 0.3 hashes into the receipt and what the
+        gateway forwards to the agent, so it is never re-encoded.
+        """
         stream = self._proc.stdout
         assert stream is not None
         while True:
@@ -96,11 +127,15 @@ class RefereeWorker:
                 raise WorkerError("host did not answer in time", "timeout") from exc
             if not line:
                 raise WorkerError("host exited", "exited")
-            text = line.decode("utf-8", "replace").strip()
-            if text.startswith("{"):
-                return json.loads(text)
+            raw = line.strip()
+            if raw.startswith(b"{"):
+                return json.loads(raw), raw
 
     async def send(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        return (await self.send_raw(cmd))[0]
+
+    async def send_raw(self, cmd: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+        """Send ``cmd``; the reply, parsed, and its raw line."""
         if cmd.get("cmd") not in _ALLOWED:
             raise ValueError(f"command not allowed on a referee worker: {cmd.get('cmd')}")
         stdin = self._proc.stdin
@@ -110,7 +145,7 @@ class RefereeWorker:
             await stdin.drain()
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise WorkerError("host pipe closed", "exited") from exc
-        return await self._read()
+        return await self._read_raw()
 
     async def close(self) -> None:
         if self._proc.returncode is None:
@@ -118,11 +153,23 @@ class RefereeWorker:
                 assert self._proc.stdin is not None
                 self._proc.stdin.write(b'{"cmd":"quit"}\n')
                 await self._proc.stdin.drain()
-                await asyncio.wait_for(self._proc.wait(), 10)
+                await asyncio.wait_for(self._proc.wait(), self.QUIT_WAIT)
             except (OSError, TimeoutError, AssertionError):
-                self._proc.kill()
-                await self._proc.wait()
+                try:
+                    self._proc.kill()
+                except ProcessLookupError:
+                    pass
+                # ``Process.wait`` also waits for the pipes to close (Python
+                # 3.12+), so a process that handed them to a child of its own
+                # (``dotnet run``) is never "done" after the kill: close our
+                # ends instead of waiting on the child.
+                try:
+                    await asyncio.wait_for(self._proc.wait(), self.KILL_WAIT)
+                except TimeoutError:
+                    transport = getattr(self._proc, "_transport", None)
+                    if transport is not None:
+                        transport.close()
         try:
-            await asyncio.wait_for(self._stderr_task, 5)
+            await asyncio.wait_for(self._stderr_task, self.STDERR_WAIT)
         except TimeoutError:
             self._stderr_task.cancel()

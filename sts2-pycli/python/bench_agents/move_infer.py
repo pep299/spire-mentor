@@ -20,6 +20,7 @@ the next telegraph usually tells them apart.
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +66,53 @@ def _distance(rendered: list, shown: list) -> tuple[int, int]:
     return hits, dmg
 
 
+def _shape(t: list[tuple[str, int | None, int]]) -> list[tuple[str, int]]:
+    """Intent kinds with hit counts: what a move fixes, unlike the damage,
+    which Strength, Weak and the like move inside a round."""
+    return sorted((k, h) for k, _, h in t)
+
+
+# TestSubject.cs: the form is public through max HP (111/212/313 at
+# ToughEnemies) and each form has its own moves; Respawn moves it to the next.
+# MULTI_CLAW and PHASE3_LACERATE telegraph the same 11x3, so without the form
+# the second form's log runs on into the third.
+_FORM_MAX_HP = {"TestSubject": (111, 212, 313)}
+_FORM_MOVES = {
+    "TestSubject": (
+        {"BITE", "SKULL_BASH", "RESPAWN"},
+        {"MULTI_CLAW", "RESPAWN"},
+        {"PHASE3_LACERATE", "BIG_POUNCE", "BURNING_GROWL", "RESPAWN"},
+    )
+}
+
+
+# Moves a monster is forced onto mid-round with SetMoveImmediate (TestSubject.cs
+# 171, WaterfallGiant.cs, Queen.cs, ReattachPower.cs:62). The move it had
+# rolled stays in its StateLog (MonsterMoveStateMachine.ForceCurrentState logs
+# nothing), so the forced move is added after it instead of replacing it.
+FORCED_MOVES = {
+    "TestSubject": "RESPAWN",
+    "WaterfallGiant": "ABOUT_TO_BLOW",
+    "Queen": "ENRAGE",
+    "DecimillipedeSegment": "DEAD",
+}
+
+
+def _forced(kind: str) -> str | None:
+    if kind.startswith("DecimillipedeSegment"):
+        kind = "DecimillipedeSegment"  # Front / Middle / Back share the model
+    return FORCED_MOVES.get(kind)
+
+
+def _form_moves(kind: str, enemy: dict[str, Any]) -> set[str] | None:
+    hps = _FORM_MAX_HP.get(kind)
+    mhp = int(enemy.get("max_hp") or 0)
+    if not hps or not mhp:
+        return None
+    form = min(range(len(hps)), key=lambda k: abs(hps[k] - mhp))
+    return _FORM_MOVES[kind][form]
+
+
 @dataclass
 class _Enemy:
     kind: str
@@ -86,6 +134,8 @@ class MoveTracker:
     calls: int = 0
     ambiguous: int = 0
     unmatched: int = 0
+    overridden: int = 0
+    _catalog: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
 
     def _wire(self, obs: dict[str, Any]) -> dict[str, Any]:
         obs = {**obs, "game_version": self.game_version}
@@ -104,46 +154,111 @@ class MoveTracker:
         step1.sort(key=lambda p: -float(p.get("certainty", 0)))
         return [(p["move_id"], _rendered(p.get("intents"))) for p in step1]
 
-    def _catalog_fit(self, kind: str, move: str, shown: list) -> tuple[int, int]:
-        """``_distance`` of a catalog move's base intent to the shown ones."""
-        for mv in sts2_rs.monster_moves(kind, self.ascension, self.game_version):
-            if mv["id"] == move and mv.get("intent"):
-                return _distance(_rendered([mv["intent"]]), shown)
+    def _moves(self, kind: str) -> list[dict[str, Any]]:
+        if kind not in self._catalog:
+            self._catalog[kind] = list(
+                sts2_rs.monster_moves(kind, self.ascension, self.game_version)
+            )
+        return self._catalog[kind]
+
+    @staticmethod
+    def _expected(mv: dict[str, Any], enc: dict[str, Any]) -> list[tuple[str, int | None, int]]:
+        """A catalog move's intents as the view would show them on ``enc``.
+
+        The catalog's damage is the ascension-scaled base; the view's
+        carries the enemy's Strength and Weak, both visible in its powers.
+        Modifiers on the player's side (Vulnerable) are left out: they
+        shift every candidate alike.
+        """
+        powers = {str(p.get("name")): int(p.get("amount") or 0) for p in enc.get("powers") or []}
+        strength, weak = powers.get("STRENGTH", 0), powers.get("WEAK", 0) > 0
+        out = []
+        for k, d, h in _rendered(mv.get("intents") or []):
+            if k == "Attack" and d is not None:
+                d = max(0, d + strength)
+                d = int(d * 0.75) if weak else d
+            out.append((k, d, h))
+        return sorted(out, key=repr)
+
+    def _catalog_fit(
+        self, kind: str, move: str, shown: list, enc: dict[str, Any]
+    ) -> tuple[int, int]:
+        """``_distance`` of a catalog move's expected intents to the shown ones."""
+        for mv in self._moves(kind):
+            if mv["id"] == move and mv.get("intents"):
+                return _distance(self._expected(mv, enc), shown)
         return (99, 999)
 
-    def _catalog_match(self, kind: str, shown: list, *, opening: bool) -> str | None:
+    def _catalog_match(
+        self,
+        kind: str,
+        shown: list,
+        enc: dict[str, Any],
+        *,
+        prev: str | None,
+        only: set[str] | None = None,
+    ) -> str | None:
         """The catalog move closest to the shown intents.
 
-        The catalog lists a move's primary intent with its ascension-scaled
-        base amount; the shown damage carries modifiers (Strength, Weak), so
-        the closest amount wins rather than an equal one.
+        Ranked by, in order: how many intent kinds differ (the catalog lists
+        every intent of a move, so HARDENING_STRIKE's Attack + Defend is told
+        from PIERCING_GAZE's lone Attack); whether the move can follow
+        ``prev`` (Fogmog's SWIPE_RANDOM follows SWIPE, SWIPE does not);
+        hit counts and the damage gap after the enemy's Strength and Weak;
+        then, for an opening move, the catalog's ``initial`` mark.
         """
-        kinds = {k for k, _, _ in shown}
+        moves = self._moves(kind)
+        if not shown:
+            # A move with no intent shows nothing: the Battleworn Dummy's
+            # only move, NOTHING_MOVE (GH #1933). Without it the dummy is
+            # rebuilt AI-less, rolling the stand-in Attack 5.
+            quiet = [mv["id"] for mv in moves if not mv.get("intents")]
+            return quiet[0] if len(quiet) == 1 else None
+        after = next((mv.get("next") for mv in moves if mv["id"] == prev), None)
+        want = Counter(_kinds(shown))
         best: tuple | None = None
         pick = None
-        for order, mv in enumerate(sts2_rs.monster_moves(kind, self.ascension, self.game_version)):
-            it = mv.get("intent") or {}
-            if it.get("kind") not in kinds:
+        for order, mv in enumerate(moves):
+            if only is not None and mv["id"] not in only:
                 continue
-            same = [x for x in shown if x[0] == it.get("kind")]
-            times = int(it.get("times") or 1)
-            amount = it.get("amount")
-            if it.get("kind") == "Attack":
-                gap = min(
-                    abs((d or 0) - (amount or 0)) + (0 if h == times else 100) for _, d, h in same
-                )
-            else:
-                gap = 0
-            score = (gap, 0 if (mv.get("initial") or not opening) else 1, len(kinds) - 1, order)
+            exp = self._expected(mv, enc)
+            have = Counter(_kinds(exp))
+            if not have & want:
+                continue
+            kinds_off = sum(((have - want) + (want - have)).values())
+            unreachable = bool(after) and mv["id"] not in after
+            hits, dmg = _distance(exp, shown)
+            not_opening = prev is None and not mv.get("initial")
+            score = (kinds_off, unreachable, hits, dmg, not_opening, order)
             if best is None or score < best:
                 best, pick = score, mv["id"]
         return pick
 
     def infer(self, obs: dict[str, Any]) -> list[dict[str, Any]]:
+        """Guesses for ``obs["enemies"]``, the living."""
+        return self.infer_board(obs)[0]
+
+    def infer_board(self, obs: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Guesses for ``obs["enemies"]`` and for ``obs["dead_enemies"]``.
+
+        A dead enemy the host still lists is a corpse that revives (Test
+        Subject, Illusion). It telegraphs its revive move, and the engine
+        revives it only through that move: a corpse rebuilt with no move
+        comes back AI-less, rolling the stand-in Attack 5 (GH #1933).
+        """
         wire = self._wire(obs)
-        rnd = obs.get("round")
+        alive = obs.get("enemies") or []
+        board = [*alive, *(obs.get("dead_enemies") or [])]
+        out = self._infer_all(wire, board, obs.get("round"))
+        return out[: len(alive)], out[len(alive) :]
+
+    def _infer_all(
+        self, wire: dict[str, Any], board: list[dict[str, Any]], rnd: Any
+    ) -> list[dict[str, Any]]:
+        # The adapter lays out ``$.encounter`` as the living, then the
+        # corpses, both in the order the observation lists them.
         out = []
-        for i, e in enumerate(obs.get("enemies") or []):
+        for i, e in enumerate(board):
             kind = wire["encounter"][i]["kind"]
             shown = _shown(e.get("intents"))
             # The creature's fight id survives another enemy's death; its
@@ -154,16 +269,26 @@ class MoveTracker:
                 st = _Enemy(kind)
                 self.enemies[ident] = st
             same_round = bool(st.log) and st.round == rnd
-            if same_round and st.shown == shown:
-                pass  # nothing new
+            if same_round and st.shown is not None and _shape(st.shown) == _shape(shown):
+                # Same kinds and hits: only the damage moved (Strength, Weak,
+                # Debilitate). The move stays; re-inferring it from the new
+                # damage alone took Thieving Hopper's Thievery for Nab.
+                st.shown = shown
+            elif not shown and e.get("is_dead", e.get("hp") == 0):
+                pass  # a corpse that shows nothing keeps the move it died with
             else:
                 # A new round rolled a new move. Inside a round the move
                 # stays, but what it shows can change (Weak, Strength, a
                 # stun), so it is inferred again in place.
-                if same_round:
-                    st.log.pop()
+                popped = st.log.pop() if same_round else None
                 self.calls += 1
                 move = None
+                fit: tuple[int, int] | None = None
+                enc = wire["encounter"][i]
+                allowed = _form_moves(kind, e)
+                if st.log and allowed is not None and st.log[-1] not in allowed:
+                    # A new form whose Respawn telegraph was never shown.
+                    st.log.clear()
                 if st.log:
                     cands = self._candidates_after(wire, i, st.log[-1])
                     scored = sorted(
@@ -177,20 +302,45 @@ class MoveTracker:
                         and scored[0][2] != scored[1][2]
                     ):
                         self.ambiguous += 1
+                    if allowed is not None:
+                        scored = [x for x in scored if x[2] in allowed]
                     move = scored[0][2] if scored else None
-                    # The engine samples one branch of a random move choice;
-                    # when that branch fits worse than the catalog's closest
-                    # move, the catalog's wins.
-                    alt = self._catalog_match(kind, shown, opening=False)
-                    if alt is not None and (
-                        move is None or self._catalog_fit(kind, alt, shown) < scored[0][0]
-                    ):
-                        move = alt
+                    fit = scored[0][0] if scored else None
+                    # The engine's forecast walks only the likeliest branch of
+                    # a random move choice (The Obscura's PIERCING_GAZE, never
+                    # its equally likely HARDENING_STRIKE); when that branch
+                    # fits worse than the catalog's closest move, the
+                    # catalog's wins.
+                    alt = self._catalog_match(kind, shown, enc, prev=st.log[-1], only=allowed)
+                    if alt is not None:
+                        alt_fit = self._catalog_fit(kind, alt, shown, enc)
+                        if move is None or alt_fit < scored[0][0]:
+                            move, fit = alt, alt_fit
                 if move is None:
-                    move = self._catalog_match(kind, shown, opening=not st.log)
+                    move = self._catalog_match(kind, shown, enc, prev=None, only=allowed)
+                    if move is not None:
+                        fit = self._catalog_fit(kind, move, shown, enc)
+                if move is not None and fit is not None and fit[0] > 0:
+                    # The shown hit count rules the move out (Corpse Slug's
+                    # WHIP_SLAP hits twice, GLOMP once, whatever the log
+                    # predicts): take the catalog move that shows it.
+                    alt = self._catalog_match(kind, shown, enc, prev=None, only=allowed)
+                    if alt is not None and self._catalog_fit(kind, alt, shown, enc)[0] == 0:
+                        self.overridden += 1
+                        move = alt
                 if move is None:
                     self.unmatched += 1
                 else:
+                    if (
+                        popped is not None
+                        and popped != move
+                        and (_forced(kind) == move or _is_stun(move))
+                    ):
+                        # A stun mid-round (CreatureCmd.Stun, Creature.cs:525-545
+                        # SetMoveImmediate) logs nothing: the telegraphed move
+                        # stays StateLog.Last(), the stun's follow-up (diag4:
+                        # Ravenous dropped Corpse Slug's Glomp from the log).
+                        st.log.append(popped)
                     st.log.append(move)
                 st.shown, st.round = shown, rnd
             out.append(
@@ -200,3 +350,9 @@ class MoveTracker:
                 }
             )
         return out
+
+
+def _is_stun(move: str) -> bool:
+    """A Stun intent's move: the synthetic STUNNED, or a model's own STUN_MOVE
+    (Terror Eel, Ceremonial Beast), which the game enters only as that stun."""
+    return str(move).upper().removesuffix("_MOVE") in ("STUNNED", "STUN")

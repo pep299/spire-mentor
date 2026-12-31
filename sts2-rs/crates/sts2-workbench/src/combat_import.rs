@@ -132,6 +132,7 @@ fn registry(kind: &str) -> &'static BTreeSet<String> {
             "card",
             "card_any",
             "relic",
+            "relic_kind_any",
             "power",
             "power_any",
             "potion",
@@ -532,12 +533,19 @@ fn translate_card(
             spec.insert("base_block".into(), json!(b));
         }
     }
+    if c_id == "MAD_SCIENCE" {
+        if let Some(rider) = get(card, "tinker_time_rider").and_then(str_of) {
+            spec.insert("tinker_time_rider".into(), json!(rider));
+        }
+    }
     // Hand-only keyword flags: the static card properties, never the
     // dynamic `playable` (see `realgame_adapter._keywords_for_hand_card`).
     if hand {
         let mut flags: Vec<&str> = Vec::new();
         if truthy(card.get("retain")) {
             flags.push("retain");
+        } else if truthy(card.get("will_retain")) {
+            flags.push("retain_turn");
         }
         if truthy(card.get("ethereal")) {
             flags.push("ethereal");
@@ -606,11 +614,18 @@ fn translate_card(
 
 /// `_translate_relic` (both stages): a registry-valid `id`, else the title
 /// map, else a leaked loc key; `counter` / `is_wax` / `is_melted` forwarded.
+///
+/// The `id` is checked against `relic_kind_any`, every build's combat relics
+/// (GH #1522). `relic` is the combat-ctx embedding's universe, which leaves
+/// out the v0.113.0-only relics, so a live board lost its Wuppy (and with it
+/// the counter that is the pet's `CurrentHp`), Byrdine, Bath Robes, .... The
+/// title map stays pruned against `relic`, as the card and power maps stay
+/// narrow.
 fn translate_relic(relic: &Value, path: &str) -> Result<Value, UnsupportedState> {
     let mut relic_id: Option<String> = get(relic, "id")
         .and_then(str_of)
         .map(|s| s.trim().to_uppercase())
-        .filter(|s| !s.is_empty() && registry("relic").contains(s));
+        .filter(|s| !s.is_empty() && registry("relic_kind_any").contains(s));
     if relic_id.is_none() {
         let name = get(relic, "name")
             .and_then(str_of)
@@ -663,7 +678,8 @@ fn translate_potion(slot: &Value, path: &str, warnings: &mut Vec<String>) -> Val
     Value::Null
 }
 
-/// `_translate_power` (both stages): a registry id, the id minus `_POWER`,
+/// `_translate_power` (both stages): a renamed id
+/// ([`sts2_wire::state_dict::POWER_NAME_ALIASES`]), a registry id, the id minus `_POWER`,
 /// the title map, then a leaked loc key; `vars` through the explicit table;
 /// `display_amount` as `display`.
 fn translate_power(power: &Value, path: &str) -> Result<Value, UnsupportedState> {
@@ -672,7 +688,13 @@ fn translate_power(power: &Value, path: &str) -> Result<Value, UnsupportedState>
         .ok_or_else(|| UnsupportedState(format!("{path}.name: required key missing")))?;
     let reg = registry("power_any");
     let raw_id = get(power, "id").and_then(str_of).filter(|s| !s.is_empty());
+    let alias = raw_id.and_then(|id| {
+        let bare = id.strip_suffix("_POWER").unwrap_or(id);
+        let name = sts2_wire::state_dict::canonical_power_name(bare);
+        (name != bare).then(|| name.to_string())
+    });
     let mut pid: Option<String> = match raw_id {
+        _ if alias.is_some() => alias,
         Some(id) if reg.contains(id) => Some(id.to_string()),
         Some(id)
             if id
@@ -759,7 +781,7 @@ fn py_str(v: &Value) -> String {
 }
 
 /// `_translate_intent` (both stages): `intent_type` is the kind; `damage` →
-/// `amount`, `hits` → `times`.
+/// `amount`, `hits` → `times`, `base_damage` → `base_amount`.
 fn translate_intent(intent: &Value, path: &str) -> Result<Value, UnsupportedState> {
     let kind = get(intent, "intent_type")
         .and_then(str_of)
@@ -771,6 +793,11 @@ fn translate_intent(intent: &Value, path: &str) -> Result<Value, UnsupportedStat
     }
     if let Some(h) = int_of(intent.get("hits")) {
         out.insert("times".into(), json!(h));
+    }
+    // The attack's move-table number, before modifiers (GH #1708, #1709):
+    // the rebuild's base, which the shown number hides once it floors at 0.
+    if let Some(b) = int_of(intent.get("base_damage")) {
+        out.insert("base_amount".into(), json!(b));
     }
     Ok(Value::Object(out))
 }
@@ -1096,6 +1123,7 @@ fn copy_seat_history(src: &Value, out: &mut Map<String, Value>, truthy_only: boo
         "extra_turns_taken_this_combat",
         "cards_drawn_this_combat",
         "cards_generated_this_combat",
+        "card_plays_finished_this_combat",
         "discards_this_turn",
     ] {
         let Some(n) = int_of(src.get(key)) else {
@@ -1313,14 +1341,17 @@ fn resolve_power_appliers(out: &mut Value, seats: &BTreeMap<String, i64>) {
 /// levels act in a fight). Twin of `sts2_core::ascension::combat_ascension`.
 const BLITZ_FIGHT_ASCENSION: [u8; 6] = [0, 0, 0, 8, 9, 9];
 
-/// `$.game_version` for the wire: the build, normalized (a hotfix is its
-/// base build), or `None` for v0.107.1 and a board that names no build.
+/// `$.game_version` for the wire: the engine build the board's game plays
+/// on (`GameVersion::for_live_game`: a hotfix is its base build, a game
+/// newer than every build the newest one), or `None` for v0.107.1 and a
+/// board that names no build. A board comes from the running game, so it is
+/// read as the advisor reads the mod's requests.
 fn wire_game_version(board: &Value) -> Result<Option<&'static str>, UnsupportedState> {
     use sts2_core::game_version::GameVersion;
     match board.get("game_version") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(Value::String(s)) => match s.parse::<GameVersion>() {
+        Some(Value::String(s)) => match GameVersion::for_live_game(s) {
             Ok(GameVersion::V0_107_1) => Ok(None),
             Ok(v) => Ok(Some(v.as_str())),
             Err(e) => unsupported(format!("$.game_version: {e}")),
@@ -1510,6 +1541,9 @@ pub fn combat_wire_from_bridge(
     }
     if let Some(wuppy) = translate_wuppy(arr(board, "pets")) {
         player_out.insert("wuppy".into(), wuppy);
+    }
+    if let Some(n) = int_of(player.get("shivs_played_this_turn")) {
+        player_out.insert("shivs_played_this_turn".into(), json!(n.max(0)));
     }
     if let Some(cppt) = player
         .get("cards_played_this_turn")
@@ -1853,14 +1887,30 @@ mod tests {
         assert!(translate_power(&json!({"id": "X", "name": "Not A Power"}), "$").is_err());
     }
 
+    /// v0.113.0 renamed `AmbergrisPower` to `ExtraTurnPower`, which the mod
+    /// sends as `EXTRA_TURN_POWER` (title "Extra Turn"); the engine keeps
+    /// `PowerKind::Ambergris`. Unmapped, the board dropped The Hanged Man's
+    /// and the Ambergris potion's extra turn.
+    #[test]
+    fn the_v0113_extra_turn_power_is_ambergris() {
+        let p = translate_power(
+            &json!({"id": "EXTRA_TURN_POWER", "name": "Extra Turn", "amount": 1}),
+            "$",
+        )
+        .unwrap();
+        assert_eq!(p["name"], "AMBERGRIS");
+        assert_eq!(p["amount"], 1);
+    }
+
     /// GH #1906: the seat-history counts the mod now sends reach the board,
     /// as `adapter._copy_seat_history` keeps them.
     #[test]
     fn the_newer_seat_history_counts_are_kept() {
         let src = json!({"cards_drawn_this_combat": 9, "cards_generated_this_combat": 2,
-            "discards_this_turn": 3});
+            "discards_this_turn": 3, "card_plays_finished_this_combat": 4});
         let mut out = Map::new();
         copy_seat_history(&src, &mut out, false);
+        assert_eq!(out.get("card_plays_finished_this_combat"), Some(&json!(4)));
         assert_eq!(out.get("cards_drawn_this_combat"), Some(&json!(9)));
         assert_eq!(out.get("cards_generated_this_combat"), Some(&json!(2)));
         assert_eq!(out.get("discards_this_turn"), Some(&json!(3)));
@@ -1910,6 +1960,24 @@ mod tests {
             "FROST"
         );
         assert!(translate_orb(&json!({"id": "FIRE_ORB"}), "$").is_err());
+    }
+
+    #[test]
+    fn live_card_variants_and_per_turn_history_reach_the_wire() {
+        let board = json!({
+            "type":"combat_action","round":2,
+            "player":{"hp":50,"max_hp":70,"energy":2,"max_energy":3,"shivs_played_this_turn":2},
+            "hand":[{"id":"MAD_SCIENCE","type":"Attack","tinker_time_rider":"Sapping"},
+                    {"id":"DEFEND_SILENT","type":"Skill","will_retain":true},
+                    {"id":"SHIV","type":"Attack","retain":true,"will_retain":true}],
+            "enemies":[{"id":"NIBBIT","is_alive":true,"hp":20,"max_hp":30,"intents":[]}],
+            "run_state":{"character":"SILENT"}
+        });
+        let (wire, _) = combat_wire_from_bridge(&board, "Silent", 3).unwrap();
+        assert_eq!(wire["deck"]["hand"][0]["tinker_time_rider"], "Sapping");
+        assert_eq!(wire["deck"]["hand"][1]["flags"], json!(["retain_turn"]));
+        assert_eq!(wire["deck"]["hand"][2]["flags"], json!(["retain"]));
+        assert_eq!(wire["player"]["shivs_played_this_turn"], 2);
     }
 
     #[test]
@@ -1974,6 +2042,53 @@ mod tests {
         assert_eq!(cs.player.current_hp, 50);
     }
 
+    /// GH #1709: the mod sends an attack's base damage (C#
+    /// `AttackIntent.DamageCalc()`) as the headless host does (#1708); it
+    /// reaches the engine wire as the intent's `base_amount`, which the
+    /// rebuild takes over the shown number, floored at 0 under -20 Strength.
+    #[test]
+    fn a_board_attacks_base_damage_becomes_the_intents_base_amount() {
+        let board = json!({
+            "type": "combat_action", "round": 1,
+            "player": {"hp": 50, "max_hp": 80, "block": 0, "energy": 3, "max_energy": 3, "powers": []},
+            "hand": [], "draw_pile": {"cards": []}, "discard_pile": {"cards": []},
+            "exhaust_pile": {"cards": []},
+            "enemies": [{"id": "NIBBIT", "name": "Nibbit", "is_alive": true, "hp": 20, "max_hp": 30,
+                "block": 0, "powers": [{"id": "STRENGTH_POWER", "name": "Strength", "amount": -20}],
+                "next_move_id": "BUTT_MOVE",
+                "intents": [{"kind": "SingleAttackIntent", "intent_type": "Attack",
+                    "damage": 0, "hits": 1, "total_damage": 0, "base_damage": 12}]}],
+            "potions": [],
+            "run_state": {"gold": 0, "character": "IRONCLAD", "ascension": 0,
+                "relics": [], "master_deck": []},
+        });
+        let (wire, _) = combat_wire_from_bridge(&board, "Ironclad", 0).unwrap();
+        assert_eq!(
+            wire["encounter"][0]["intents"][0],
+            json!({"kind": "Attack", "amount": 0, "times": 1, "base_amount": 12})
+        );
+        let cs = sts2_wire::state_from_json(&wire).expect("engine parses the wire");
+        let nibbit = cs
+            .creatures
+            .iter()
+            .find(|c| c.id == cs.enemy_uids[0].0)
+            .expect("the Nibbit");
+        assert_eq!(
+            nibbit.intent,
+            Some(sts2_core::Intent::Attack { damage: 12 })
+        );
+        // A board without it (an older mod) translates as before.
+        let mut old = board.clone();
+        old["enemies"][0]["intents"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("base_damage");
+        let (wire, _) = combat_wire_from_bridge(&old, "Ironclad", 0).unwrap();
+        assert!(wire["encounter"][0]["intents"][0]
+            .get("base_amount")
+            .is_none());
+    }
+
     #[test]
     fn a_wuppy_pet_becomes_the_engines_wuppy() {
         // GH #1496: the v0.113.0 Wuppy pet rides `$.player.wuppy` (no warning),
@@ -1987,9 +2102,7 @@ mod tests {
                 "enemies": [{"id": "NIBBIT", "name": "Nibbit", "is_alive": true, "hp": 20, "max_hp": 30,
                     "block": 0, "powers": [], "next_move_id": "BITE_MOVE", "intents": []}],
                 "potions": [], "pets": [pet],
-                // No Wuppy relic: a v0.113.0-only relic is still dropped from
-                // a live board (the `relic` registry is the embedding's), and
-                // the pet does not need it.
+                // No Wuppy relic: the pet does not need it.
                 "run_state": {"gold": 0, "character": "IRONCLAD", "ascension": 0,
                     "relics": [], "master_deck": []},
             })
@@ -2021,5 +2134,79 @@ mod tests {
             wire["player"]["wuppy"],
             json!({"alive": false, "hp": 0, "max_hp": 30, "block": 0})
         );
+    }
+
+    #[test]
+    fn a_board_from_an_unported_game_plays_on_the_newest_build_below_it() {
+        // A game the engine has no build of imports as the newest build
+        // below it instead of being refused, like the advisor's requests.
+        let board = |version: &str| {
+            json!({
+                "type": "combat_action", "round": 1, "game_version": version,
+                "player": {"hp": 50, "max_hp": 80, "block": 0, "energy": 3, "max_energy": 3, "powers": []},
+                "hand": [], "draw_pile": {"cards": []}, "discard_pile": {"cards": []},
+                "exhaust_pile": {"cards": []},
+                "enemies": [{"id": "NIBBIT", "name": "Nibbit", "is_alive": true, "hp": 20, "max_hp": 30,
+                    "block": 0, "powers": [], "next_move_id": "BITE_MOVE", "intents": []}],
+                "potions": [],
+                "run_state": {"gold": 0, "character": "IRONCLAD", "ascension": 0,
+                    "relics": [], "master_deck": []},
+            })
+        };
+        for (version, want) in [
+            ("v0.116.0", "v0.115.0"),
+            ("v0.115.0", "v0.115.0"),
+            ("v0.113.1", "v0.113.0"),
+            ("v0.112.0", "v0.111.0"),
+        ] {
+            let (wire, _) = combat_wire_from_bridge(&board(version), "Ironclad", 0).unwrap();
+            assert_eq!(wire["game_version"], json!(want), "{version}");
+            sts2_wire::state_from_json(&wire).expect("engine parses the wire");
+        }
+        let err = combat_wire_from_bridge(&board("v0.99.0"), "Ironclad", 0).unwrap_err();
+        assert!(err.0.contains("$.game_version"), "{}", err.0);
+    }
+
+    #[test]
+    fn a_later_builds_relic_survives_the_board_import() {
+        // GH #1522: the id check ran against `relic`, the combat-ctx
+        // embedding's v0.111.0 universe, so every v0.113.0-only relic (Wuppy,
+        // Byrdine, Bath Robes, ...) was dropped from a live board and the
+        // Wuppy's counter (its `CurrentHp`) went with it.
+        let board = json!({
+            "type": "combat_action", "round": 1, "game_version": "v0.113.0",
+            "player": {"hp": 50, "max_hp": 80, "block": 0, "energy": 3, "max_energy": 3, "powers": []},
+            "hand": [], "draw_pile": {"cards": []}, "discard_pile": {"cards": []},
+            "exhaust_pile": {"cards": []},
+            "enemies": [{"id": "NIBBIT", "name": "Nibbit", "is_alive": true, "hp": 20, "max_hp": 30,
+                "block": 0, "powers": [], "next_move_id": "BITE_MOVE", "intents": []}],
+            "potions": [],
+            "pets": [{"id": "WUPPY", "name": "Wuppy", "is_alive": true, "hp": 17, "max_hp": 30, "block": 0}],
+            "run_state": {"gold": 0, "character": "IRONCLAD", "ascension": 0,
+                "relics": [
+                    {"id": "WUPPY", "name": "Wuppy", "counter": 17},
+                    {"id": "BATH_ROBES", "name": "Bath Robes", "counter": null},
+                    // A run-only relic (no combat kind): still dropped, softly.
+                    {"id": "DOWSING_ROD", "name": "Dowsing Rod", "counter": null},
+                ],
+                "master_deck": []},
+        });
+        let (wire, warnings) = combat_wire_from_bridge(&board, "Ironclad", 0).unwrap();
+        let ids: Vec<&str> = wire["player"]["relics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["WUPPY", "BATH_ROBES"], "{warnings:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Dowsing Rod"), "{warnings:?}");
+        let cs = sts2_wire::state_from_json(&wire).expect("engine parses the wire");
+        let wuppy = cs
+            .relics
+            .iter()
+            .find(|r| r.kind == sts2_core::RelicKind::Wuppy)
+            .expect("the Wuppy relic is on the board");
+        assert_eq!(wuppy.counter, 17, "its counter is the pet's CurrentHp");
     }
 }

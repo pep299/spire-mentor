@@ -144,12 +144,15 @@ pub enum VarKey {
     /// (`CardModel.cs:1608-1616`) so a played dupe is REMOVED from combat
     /// instead of discarded; HistoryCourse's `CardPlaysFinished` scan
     /// filters `!IsDupe` so a dupe can't seed next round's replay; and —
-    /// crucially — `AbstractModel.MutableClone()` is `MemberwiseClone()`
+    /// before v0.113.0 — `AbstractModel.MutableClone()` is `MemberwiseClone()`
     /// (`AbstractModel.cs:104`), so a card the DUPE's own OnPlay clones
     /// (Anger's self-copy) INHERITS the flag: that poisoned copy, later
     /// hand-played, also vanishes instead of discarding (sweep seed 5192:
-    /// discard cs=13 rs=14). Rust card clones copy `combat_vars`, so the
-    /// propagation is automatic. Bead `sts2-rs-ummci` follow-up.
+    /// discard cs=13 rs=14). From v0.113.0 `CreateClone` clones the dupe's
+    /// `DupeOf` instead, so the copy is no dupe
+    /// ([`Card::clone_template_for`], and
+    /// [`crate::card_effects::stamp_generated_in_combat`] for a copy made
+    /// another way, GH #2041). Bead `sts2-rs-ummci` follow-up.
     IsDupe = 13,
     /// Marker (non-zero = flag set): this card was GENERATED mid-combat
     /// (spawned status/token, Stoke/Discovery/Calamity generation, clone)
@@ -1377,7 +1380,40 @@ impl Card {
         // drawn (Juggling cloning a parked Hellraiser play).
         clone.combat_vars.zero(VarKey::AfterCardDrawnDeferred);
         clone.combat_vars.zero(VarKey::AfterCardDrawnWalk);
+        // A v0.113.0 Trick Shot keeps its play-start "had an arrow" read in
+        // `Generic` while it resolves. C# computes it in
+        // `GetResultLocationForCardPlay` when each play starts
+        // (CardModel.cs:2043), so a copy made mid-play (Music Box's
+        // `AfterCardPlayed` clone) carries nothing of it (Fool act23 5018).
+        if clone.card_id == CardId::TrickShot {
+            clone.combat_vars.zero(VarKey::Generic);
+        }
         clone
+    }
+
+    /// The card C# `CardModel.CreateClone()` copies in game build `version`.
+    /// From v0.113.0 it clones a dupe's `DupeOf`, the card the dupe
+    /// duplicates (`CardModel.cs` `CreateClone`), so the clone is no dupe:
+    /// a Rust dupe is a copy of that card made for the replay, so the
+    /// template is the dupe without its [`VarKey::IsDupe`] mark. Before
+    /// v0.113.0 `CreateClone` copied the dupe as is, mark included, so a
+    /// dupe Anger's copy left combat after its own play too (sweep seed
+    /// 5192). Round-3 loadout Ironclad v0.114.0 5186: Rust kept the mark and
+    /// a later hand-played copy vanished (discard cs=19 rs=18).
+    #[must_use]
+    pub fn clone_template_for(&self, version: crate::GameVersion) -> Self {
+        let mut template = *self;
+        if version >= crate::GameVersion::V0_113_0 {
+            template.combat_vars.zero(VarKey::IsDupe);
+        }
+        template
+    }
+
+    /// [`Self::create_clone`] of [`Self::clone_template_for`]: C#
+    /// `CardModel.CreateClone()` in game build `version`.
+    #[must_use]
+    pub fn create_clone_for(&self, version: crate::GameVersion) -> Self {
+        self.clone_template_for(version).create_clone()
     }
 
     /// C# `CardModel.IsClone` (`CloneOf != null`): this card was made by
@@ -1664,9 +1700,28 @@ impl Card {
         }
     }
 
-    /// [`Self::downgrade`] in game build `version` — the exact inverse of
-    /// [`Self::upgrade_for`]. The default build is exactly [`Self::downgrade`].
+    /// C# `CardCmd.Downgrade` in game build `version`: every upgrade level
+    /// through v0.113 ([`Self::remove_all_upgrades_for`]); from v0.114.0 one
+    /// level, `DowngradeInternal(1)` resetting to 0 and replaying
+    /// `level - 1` silent upgrades (CardModel.cs:2344-2371). Only a card past
+    /// level 1 (Dingy Dagger) tells the two apart.
     pub fn downgrade_for(&mut self, version: crate::GameVersion) -> bool {
+        let level = self.upgrade_level();
+        if !self.remove_all_upgrades_for(version) {
+            return false;
+        }
+        if version >= crate::GameVersion::V0_114_0 {
+            for _ in 1..level {
+                self.upgrade_for(version);
+            }
+        }
+        true
+    }
+
+    /// C# `CardCmd.RemoveAllUpgrades` (and, through v0.113, `Downgrade`) in
+    /// game build `version` — the exact inverse of [`Self::upgrade_for`]. The
+    /// default build is exactly [`Self::downgrade`].
+    pub fn remove_all_upgrades_for(&mut self, version: crate::GameVersion) -> bool {
         if version.is_default() {
             return self.downgrade();
         }
@@ -1762,6 +1817,18 @@ impl Card {
                 (factory(self.card_id, false), factory(self.card_id, true))
             {
                 self.apply_upgrade_delta(&base, &upgraded);
+                // An `OnUpgrade` that calls `RemoveKeyword(Ethereal)` (Echo
+                // Form, Void Form, Apparition) takes it out of `LocalKeywords`,
+                // which also holds an Ethereal `CardCmd.ApplyKeyword` added
+                // (Ghost Seed, Music Box): C# `RemoveKeyword` drops it whatever
+                // its source (CardModel.cs, all builds; v0.113 keeps the
+                // outside set only for a later downgrade, which restores the
+                // base card's own Ethereal anyway). GH #1907, from #1895.
+                if crate::card_effects::card_ethereal_inst(&base)
+                    && !crate::card_effects::card_ethereal_inst(&upgraded)
+                {
+                    self.combat_vars.zero(VarKey::EtherealThisCombat);
+                }
             }
         }
         true
@@ -2566,8 +2633,11 @@ pub fn emit_pile_trace(
 /// site. Real consumers (Headbutt's PendingChoice resolver,
 /// [`draw`] itself, [`discard_pile_into_draw_pile`]) maintain the
 /// invariant in the common path.
-pub fn shuffle(player: &mut PlayerCombatState, rng: &mut CombatRng) {
-    shuffle_for(player, rng, crate::GameVersion::V0_107_1);
+///
+/// `cards` is the card arena the pile's uids index: a deferred-order pile
+/// re-sorts by card content ([`crate::blindfold::canonical_key`]).
+pub fn shuffle(player: &mut PlayerCombatState, cards: &[Card], rng: &mut CombatRng) {
+    shuffle_for(player, cards, rng, crate::GameVersion::V0_107_1);
 }
 
 /// [`shuffle`] for game build `version`. v0.113.0 `UnstableShuffle` draws
@@ -2576,6 +2646,7 @@ pub fn shuffle(player: &mut PlayerCombatState, rng: &mut CombatRng) {
 /// that one draw.
 pub fn shuffle_for(
     player: &mut PlayerCombatState,
+    cards: &[Card],
     rng: &mut CombatRng,
     version: crate::GameVersion,
 ) {
@@ -2589,7 +2660,7 @@ pub fn shuffle_for(
     // Bead `sts2-rs-09x5n` (F2 `HiddenInfoMode::BeliefDraw`, lightspeed
     // `CardPile` port): an order-dissolving mutation on a deferred-draw-order
     // pile re-sorts the unknown middle segment into its canonical
-    // (uid-ascending) form instead of physically shuffling it, consuming NO
+    // (content, then uid) form instead of physically shuffling it, consuming NO
     // RNG — the random CHOICE of draw order is deferred to draw time
     // (`crate::cards::draw`), never sampled here. This covers every caller
     // of `shuffle` uniformly: the auto-reshuffle
@@ -2601,7 +2672,7 @@ pub fn shuffle_for(
     // the root — so there is exactly one canonical ordering in the engine,
     // not two competing definitions.
     if player.deferred_draw_order {
-        crate::blindfold::canonicalize_unknown_middle(player);
+        crate::blindfold::canonicalize_unknown_middle(player, cards);
         return;
     }
     // Fast path: no pins -> identical to the legacy single-call shuffle.
@@ -2674,7 +2745,7 @@ pub fn unknown_middle_uids(player: &PlayerCombatState) -> SmallVec<[CardUid; 32]
 /// (player-KNOWN information — deterministic, no RNG), and
 /// [`PlayerCombatState::pinned_bottom`] still pops last once the middle is
 /// exhausted; but the "unknown" middle segment (kept CANONICAL —
-/// uid-sorted, never physically shuffled — by [`shuffle`] and every other
+/// content-sorted, never physically shuffled — by [`shuffle`] and every other
 /// order-dissolving mutation) draws a uniformly random ELEMENT instead of
 /// always taking the front. A singleton unknown segment draws
 /// deterministically with **no** RNG read (mirrors
@@ -2770,7 +2841,7 @@ pub(crate) fn pop_next_card(player: &mut PlayerCombatState, rng: &mut CombatRng)
 ///
 /// Under [`PlayerCombatState::deferred_draw_order`] the physical top of
 /// the unknown middle is not `draw[0]`: that segment is kept CANONICAL
-/// (uid-sorted), so `draw[0]` is merely its lowest-uid card. "The top
+/// (content-sorted), so `draw[0]` is merely its first card in that order. "The top
 /// card" is the same random variable "the next card drawn" is, so this
 /// delegates to [`pop_next_card`] — a known `pinned_top` card pops
 /// deterministically with no RNG, a >=2-card unknown middle samples
@@ -2869,7 +2940,7 @@ pub(crate) fn peek_top_card_if(
 
 /// Undo the PIN of a top card that [`peek_top_card_if`] SAMPLED and that did
 /// not satisfy its predicate: take it off the physical top, clear its pin and
-/// fold it back into the canonical (uid-sorted) unknown middle. The pile is
+/// fold it back into the canonical (content-sorted) unknown middle. The pile is
 /// then laid out exactly as before the peek; only the RNG cursor moved, and
 /// `chance_outcome_hash` ignores that, so every miss of one peek is the same
 /// search outcome. GH #785 / #894.
@@ -2882,7 +2953,7 @@ pub(crate) fn peek_top_card_if(
 /// Nostalgia) is information the player has and must never be dropped. As a
 /// guard, this is a no-op unless `uid` is the pinned physical top of a
 /// deferred-order pile.
-pub(crate) fn drop_sampled_top_pin(player: &mut PlayerCombatState, uid: CardUid) {
+pub(crate) fn drop_sampled_top_pin(player: &mut PlayerCombatState, cards: &[Card], uid: CardUid) {
     if !player.deferred_draw_order
         || player.draw.first() != Some(&uid)
         || !player.pinned_top.contains(&uid)
@@ -2891,7 +2962,7 @@ pub(crate) fn drop_sampled_top_pin(player: &mut PlayerCombatState, uid: CardUid)
     }
     player.draw.remove(0);
     unpin(player, uid);
-    insert_into_unknown_sorted(player, uid);
+    insert_into_unknown_sorted(player, cards, uid);
 }
 
 /// Remove and return the FIRST draw-pile card, counting from the physical
@@ -2944,7 +3015,7 @@ pub(crate) fn pop_first_card_matching(
 }
 
 /// Insert `uid` into the unknown middle segment of `player.draw`,
-/// preserving canonical (uid-ascending) sortedness, consuming NO RNG (bead
+/// preserving canonical (content, then uid) sortedness, consuming NO RNG (bead
 /// `sts2-rs-09x5n`, F2 `HiddenInfoMode::BeliefDraw`).
 ///
 /// Shared by every "gh#181-family" random-position-into-draw call site
@@ -2959,8 +3030,16 @@ pub(crate) fn pop_first_card_matching(
 ///
 /// Callers are responsible for gating on the flag themselves — this
 /// function unconditionally inserts sorted (it has no "legacy" branch of
-/// its own).
-pub(crate) fn insert_into_unknown_sorted(player: &mut PlayerCombatState, uid: CardUid) {
+/// its own). `cards` is the arena the uids index: the slot is by card
+/// content first ([`crate::blindfold::canonical_key`]), and `uid` must
+/// already be in it.
+pub(crate) fn insert_into_unknown_sorted(
+    player: &mut PlayerCombatState,
+    cards: &[Card],
+    uid: CardUid,
+) {
+    let key = crate::blindfold::canonical_key(cards, uid);
+    let before = |u: &CardUid| crate::blindfold::canonical_key(cards, *u) < key;
     // Stale-pin sweep FIRST — same retain-against-draw sweep
     // [`crate::blindfold::canonicalize_unknown_middle`] and [`shuffle`]
     // perform. Without it, a pin whose card left the pile WITHOUT an
@@ -2973,7 +3052,7 @@ pub(crate) fn insert_into_unknown_sorted(player: &mut PlayerCombatState, uid: Ca
     player.pinned_top.retain(|u| player.draw.contains(u));
     player.pinned_bottom.retain(|u| player.draw.contains(u));
     if player.pinned_top.is_empty() && player.pinned_bottom.is_empty() {
-        let pos = player.draw.partition_point(|&u| u < uid);
+        let pos = player.draw.partition_point(before);
         player.draw.insert(pos, uid);
         return;
     }
@@ -2985,7 +3064,7 @@ pub(crate) fn insert_into_unknown_sorted(player: &mut PlayerCombatState, uid: Ca
         .copied()
         .filter(|u| !top.contains(u) && !bot.contains(u))
         .collect();
-    let pos = middle.partition_point(|&u| u < uid);
+    let pos = middle.partition_point(before);
     middle.insert(pos, uid);
     player.draw.clear();
     player.draw.extend(top);
@@ -3207,7 +3286,11 @@ fn reshuffle_rank(card_id: CardId) -> u16 {
         // LATEST build, or a v0.113 card (MyShinies) indexes past the end.
         // Adding names only shifts ranks uniformly; the relative order of
         // older cards, which is all the sort compares, is unchanged.
-        let all = CardId::all_for(crate::GameVersion::V0_113_0);
+        // v0.114.0 drops RapidShot from `all_for`, so take v0.113.0's list
+        // and append the v0.114.0-only ids: the table is indexed by
+        // discriminant and must cover every variant.
+        let mut all = CardId::all_for(crate::GameVersion::V0_113_0);
+        all.extend_from_slice(&CardId::V0114_ONLY);
         let mut by_name: Vec<CardId> = all.clone();
         by_name.sort_by(|a, b| card_model_entry(*a).cmp(card_model_entry(*b)));
         // `presort_small_stable` packs a rank into 10 bits, below 1023.
@@ -3397,6 +3480,17 @@ impl CardModelKeyV0113 {
             .get(uid.get() as usize - 1)
             .map_or(Self::MISSING, Self::of)
     }
+
+    /// [`Self::of_uid`] with `EnergyCost.GetResolved()` taken from
+    /// `resolved` when it lists `uid` ([`ResolvedCosts`]).
+    #[must_use]
+    pub fn of_uid_resolved(cards: &CardStore, uid: CardUid, resolved: &[(CardUid, i32)]) -> Self {
+        let mut key = Self::of_uid(cards, uid);
+        if let Some(&(_, cost)) = resolved.iter().find(|(u, _)| *u == uid) {
+            key.resolved_cost = cost;
+        }
+        key
+    }
 }
 
 /// A C# `DynamicVar.BaseValue` (a `decimal`) as an exact fraction
@@ -3457,8 +3551,10 @@ impl Eq for VarBaseValue {}
 ///   `Rooms = Max(1, 4 - RoomsEntered)` (Dowsing.cs:41): the counts ride in
 ///   [`VarKey::Generic`]; neither card has another var.
 ///
-/// Not modelled: Show Off's `AimPower` (the card is not ported) and
-/// Sovereign Blade's `HitCount` (`SetRepeats` has no caller).
+/// - Show Off's `AimPower` = 5 + `IncreasedAim` (ShowOff.cs), the kill
+///   bonus kept in [`VarKey::Generic`].
+///
+/// Not modelled: Sovereign Blade's `HitCount` (`SetRepeats` has no caller).
 #[must_use]
 pub fn compare_vars_v0113(c: &Card) -> [VarBaseValue; 2] {
     let block = VarBaseValue::int(c.base_block);
@@ -3490,6 +3586,16 @@ pub fn compare_vars_v0113(c: &Card) -> [VarBaseValue; 2] {
         CardId::Dowsing => {
             return [
                 VarBaseValue::int((4 - c.combat_var(VarKey::Generic)).max(1)),
+                VarBaseValue::int(0),
+            ];
+        }
+        // Show Off's vars in ordinal order are `AimPower`, `BaseAim` and
+        // `ShowOffPower`. Only `AimPower` (`CurrentAim` = 5 + `IncreasedAim`,
+        // ShowOff.cs) differs between two copies at one upgrade level;
+        // `IncreasedAim` rides in `Generic` (`fool::show_off_after_death`).
+        CardId::ShowOffCard => {
+            return [
+                VarBaseValue::int(5 + c.combat_var(VarKey::Generic)),
                 VarBaseValue::int(0),
             ];
         }
@@ -3700,7 +3806,7 @@ where
 /// whole tuples — the final uid order is the same permutation.
 #[cfg(test)]
 fn presort_draw_for_reshuffle(player: &mut PlayerCombatState, cards: &CardStore) {
-    presort_draw_for_reshuffle_for(player, cards, crate::GameVersion::V0_107_1);
+    presort_draw_for_reshuffle_for(player, cards, crate::GameVersion::V0_107_1, &[]);
 }
 
 /// [`presort_draw_for_reshuffle`] for the given build: v0.113.0 extends the
@@ -3709,12 +3815,18 @@ fn presort_draw_for_reshuffle_for(
     player: &mut PlayerCombatState,
     cards: &CardStore,
     version: crate::GameVersion,
+    resolved: &[(CardUid, i32)],
 ) {
     if version >= crate::GameVersion::V0_113_0 {
         let mut keyed: SmallVec<[(CardModelKeyV0113, CardUid); 32]> = player
             .draw
             .iter()
-            .map(|&uid| (CardModelKeyV0113::of_uid(cards, uid), uid))
+            .map(|&uid| {
+                (
+                    CardModelKeyV0113::of_uid_resolved(cards, uid, resolved),
+                    uid,
+                )
+            })
             .collect();
         let cmp = |a: (CardModelKeyV0113, CardUid), b: (CardModelKeyV0113, CardUid)| a.0.cmp(&b.0);
         dotnet_list_sort(keyed.as_mut_slice(), &cmp);
@@ -3864,6 +3976,26 @@ pub fn discard_pile_into_draw_pile_signaling_for(
     rng: &mut CombatRng,
     version: crate::GameVersion,
 ) -> bool {
+    discard_pile_into_draw_pile_signaling_costed(player, cards, rng, version, &[])
+}
+
+/// The hook-resolved costs a v0.113+ reshuffle pre-sort reads: C#
+/// `CardModel.CompareTo` compares `EnergyCost.GetResolved()`, which runs the
+/// global `Hook.ModifyEnergyCostInCombat` listeners (Tangled's +1 on an
+/// Entangled card, and none on a card whose local cost is below 0). Only the
+/// cards whose resolved cost differs from their clamped local cost are
+/// listed; [`crate::CombatState::reshuffle_resolved_costs`] builds it.
+pub type ResolvedCosts = SmallVec<[(CardUid, i32); 4]>;
+
+/// [`discard_pile_into_draw_pile_signaling_for`] with the
+/// [`ResolvedCosts`] of the cards it may shuffle.
+pub fn discard_pile_into_draw_pile_signaling_costed(
+    player: &mut PlayerCombatState,
+    cards: &CardStore,
+    rng: &mut CombatRng,
+    version: crate::GameVersion,
+    resolved: &[(CardUid, i32)],
+) -> bool {
     if !player.draw.is_empty() || player.discard.is_empty() {
         return false;
     }
@@ -3908,8 +4040,8 @@ pub fn discard_pile_into_draw_pile_signaling_for(
     // [`presort_draw_for_reshuffle`], which resolves the sort keys once per
     // uid instead of per comparison) replicates .NET's algorithm exactly so
     // the tied run lands at the C# slot.
-    presort_draw_for_reshuffle_for(player, cards, version);
-    shuffle_for(player, rng, version);
+    presort_draw_for_reshuffle_for(player, cards, version, resolved);
+    shuffle_for(player, cards, rng, version);
     // Phase 6+: apply_enchantment_shuffle_order(state.draw, is_initial_shuffle=False)
     // Bead `sts2-rs-jlc`: the caller now fires the `after_shuffle`
     // relic-bus channel based on the returned signal.
@@ -3950,6 +4082,18 @@ pub fn shuffle_draw_and_discard_for(
     rng: &mut CombatRng,
     version: crate::GameVersion,
 ) {
+    shuffle_draw_and_discard_costed(player, cards, rng, version, &[]);
+}
+
+/// [`shuffle_draw_and_discard_for`] with the [`ResolvedCosts`] of the
+/// shuffled cards.
+pub fn shuffle_draw_and_discard_costed(
+    player: &mut PlayerCombatState,
+    cards: &CardStore,
+    rng: &mut CombatRng,
+    version: crate::GameVersion,
+    resolved: &[(CardUid, i32)],
+) {
     emit_pile_trace(player, cards, "shuf", rng.counter(), None);
     // A full shuffle scrambles all draw-pile position knowledge.
     player.pinned_top.clear();
@@ -3966,8 +4110,8 @@ pub fn shuffle_draw_and_discard_for(
     // .NET introsort tie-order (see [`dotnet_list_sort`]); the explicit
     // `Shuffle` command (Reboot, BottledPotential) routes through the
     // same C# `StableShuffle` -> `list.Sort()` as the auto-reshuffle.
-    presort_draw_for_reshuffle_for(player, cards, version);
-    shuffle_for(player, rng, version);
+    presort_draw_for_reshuffle_for(player, cards, version, resolved);
+    shuffle_for(player, cards, rng, version);
 }
 
 /// Number of shuffles that occurred during the most recent
@@ -3997,6 +4141,18 @@ pub fn draw_signaling_for(
     rng: &mut CombatRng,
     version: crate::GameVersion,
 ) -> (usize, u32) {
+    draw_signaling_costed(player, n, cards, rng, version, &[])
+}
+
+/// [`draw_signaling_for`] with the [`ResolvedCosts`] its reshuffle reads.
+pub fn draw_signaling_costed(
+    player: &mut PlayerCombatState,
+    n: i32,
+    cards: &CardStore,
+    rng: &mut CombatRng,
+    version: crate::GameVersion,
+    resolved: &[(CardUid, i32)],
+) -> (usize, u32) {
     let target = usize::try_from(n).unwrap_or(0);
     let mut moved = 0;
     let mut shuffles: u32 = 0;
@@ -4005,7 +4161,7 @@ pub fn draw_signaling_for(
             break;
         }
         if player.draw.is_empty()
-            && discard_pile_into_draw_pile_signaling_for(player, cards, rng, version)
+            && discard_pile_into_draw_pile_signaling_costed(player, cards, rng, version, resolved)
         {
             shuffles = shuffles.saturating_add(1);
         }
@@ -4136,6 +4292,18 @@ pub fn draw_for(
     rng: &mut CombatRng,
     version: crate::GameVersion,
 ) -> usize {
+    draw_costed(player, n, cards, rng, version, &[])
+}
+
+/// [`draw_for`] with the [`ResolvedCosts`] its reshuffle reads.
+pub fn draw_costed(
+    player: &mut PlayerCombatState,
+    n: i32,
+    cards: &CardStore,
+    rng: &mut CombatRng,
+    version: crate::GameVersion,
+    resolved: &[(CardUid, i32)],
+) -> usize {
     let target = usize::try_from(n).unwrap_or(0);
     let mut moved = 0;
     for _ in 0..target {
@@ -4148,7 +4316,8 @@ pub fn draw_for(
         if player.draw.is_empty() {
             // Auto-reshuffle: discard -> draw, shuffle in place. If both
             // piles are empty, this is a no-op and the next branch breaks.
-            let _ = discard_pile_into_draw_pile_signaling_for(player, cards, rng, version);
+            let _ =
+                discard_pile_into_draw_pile_signaling_costed(player, cards, rng, version, resolved);
         }
         if player.draw.is_empty() {
             // Both draw and (post-reshuffle) discard are empty — bail.
@@ -4308,12 +4477,14 @@ fn draw_via_state_collecting(
         return state.draw_suspending_collecting(n, false, own);
     }
     let hand_len_before = state.player.hand.len();
-    let moved = draw_for(
+    let resolved = state.reshuffle_resolved_costs(n);
+    let moved = draw_costed(
         &mut state.player,
         n,
         &state.cards,
         &mut state.run_rng.shuffle,
         state.game_version,
+        &resolved,
     );
     // No rider draws mid-batch here (those force the per-card loop above), so
     // the batch's own cards are the hand's new tail.
@@ -5167,7 +5338,7 @@ mod tests {
         let before: Vec<u32> = pile_iter(&p, PileKind::Draw).map(CardUid::get).collect();
 
         let mut r = rng();
-        shuffle(&mut p, &mut r);
+        shuffle(&mut p, &[], &mut r);
 
         let after: Vec<u32> = pile_iter(&p, PileKind::Draw).map(CardUid::get).collect();
         // Same multiset.
@@ -5187,7 +5358,7 @@ mod tests {
             p2.draw.push(uid(n));
         }
         let mut r2 = rng();
-        shuffle(&mut p2, &mut r2);
+        shuffle(&mut p2, &[], &mut r2);
         let after2: Vec<u32> = pile_iter(&p2, PileKind::Draw).map(CardUid::get).collect();
         assert_eq!(after, after2, "same seed must produce same permutation");
     }
@@ -5255,7 +5426,7 @@ mod tests {
     ///    `UnstableShuffle` (no pre-sort).
     #[test]
     fn compare_ranks_cover_the_v0113_only_cards() {
-        for id in CardId::V0113_ONLY {
+        for id in CardId::V0113_ONLY.into_iter().chain(CardId::V0114_ONLY) {
             let c = Card {
                 card_id: id,
                 ..Card::pod_defaults()
@@ -5485,7 +5656,7 @@ mod tests {
         expected.draw.push(uid(1));
         presort_draw_for_reshuffle(&mut expected, &store);
         let mut re = rng();
-        shuffle(&mut expected, &mut re);
+        shuffle(&mut expected, &[], &mut re);
         assert_eq!(p.draw.as_slice(), expected.draw.as_slice());
     }
 
@@ -5964,7 +6135,7 @@ mod tests {
             // Pin uid(7) to top.
             pin_top(&mut p, pinned);
             let mut r = crate::dotnet_rng::Rng::new((seed) as i32);
-            shuffle(&mut p, &mut r);
+            shuffle(&mut p, &[], &mut r);
             assert_eq!(
                 p.draw.first().copied(),
                 Some(pinned),
@@ -5992,7 +6163,7 @@ mod tests {
             }
             pin_bottom(&mut p, pinned);
             let mut r = crate::dotnet_rng::Rng::new((seed) as i32);
-            shuffle(&mut p, &mut r);
+            shuffle(&mut p, &[], &mut r);
             assert_eq!(
                 p.draw.last().copied(),
                 Some(pinned),
@@ -6035,7 +6206,7 @@ mod tests {
         assert_eq!(middle_count, 0, "test premise: middle must be empty");
 
         let mut r = crate::dotnet_rng::Rng::new(0xDEAD_BEEF_u32 as i32);
-        shuffle(&mut p, &mut r);
+        shuffle(&mut p, &[], &mut r);
 
         // Result is deterministic: top ++ middle ++ bot
         // = [uid(2), uid(1)] ++ [] ++ [uid(3)].
@@ -6044,7 +6215,7 @@ mod tests {
         // Re-shuffling with a different seed produces the same result —
         // confirms no RNG influence when middle is empty.
         let mut r2 = crate::dotnet_rng::Rng::new(0xBADF00D_u32 as i32);
-        shuffle(&mut p, &mut r2);
+        shuffle(&mut p, &[], &mut r2);
         assert_eq!(
             p.draw.as_slice(),
             &[uid(2), uid(1), uid(3)],
@@ -6065,7 +6236,7 @@ mod tests {
         // pinned_top is in draw-order: index 0 = next-drawn = uid(7), then uid(3).
         assert_eq!(p.pinned_top.as_slice(), &[uid(7), uid(3)]);
         let mut r = crate::dotnet_rng::Rng::new(0xDEAD_BEEF_u32 as i32);
-        shuffle(&mut p, &mut r);
+        shuffle(&mut p, &[], &mut r);
         assert_eq!(p.draw.first().copied(), Some(uid(7)));
         assert_eq!(p.draw.get(1).copied(), Some(uid(3)));
     }
@@ -6083,7 +6254,7 @@ mod tests {
         pin_bottom(&mut p, stale);
         assert_eq!(p.pinned_bottom.as_slice(), &[stale]);
         let mut r = crate::dotnet_rng::Rng::new(0xC0FFEE_u32 as i32);
-        shuffle(&mut p, &mut r);
+        shuffle(&mut p, &[], &mut r);
         assert!(
             p.pinned_bottom.is_empty(),
             "shuffle must drop the stale bottom pin via retain-against-draw"
@@ -6106,7 +6277,7 @@ mod tests {
         assert_eq!(p.pinned_top.as_slice(), &[stale]);
         // First shuffle: retain drops stale (not in draw).
         let mut r = crate::dotnet_rng::Rng::new(0xC0FFEE_u32 as i32);
-        shuffle(&mut p, &mut r);
+        shuffle(&mut p, &[], &mut r);
         assert!(
             p.pinned_top.is_empty(),
             "shuffle must drop the stale pin via retain-against-draw"
@@ -6153,7 +6324,7 @@ mod tests {
             let bot_snapshot = p.pinned_bottom.clone();
 
             let mut r = crate::dotnet_rng::Rng::new((seed) as i32);
-            shuffle(&mut p, &mut r);
+            shuffle(&mut p, &[], &mut r);
 
             // The first |top_snapshot| draw entries must equal top_snapshot.
             let prefix: Vec<CardUid> = p.draw.iter().take(top_snapshot.len()).copied().collect();
@@ -6339,7 +6510,7 @@ mod tests {
             let mut pre: Vec<u32> = p.draw.iter().map(|c| c.get()).collect();
             pre.sort_unstable();
 
-            shuffle(&mut p, &mut rng);
+            shuffle(&mut p, &[], &mut rng);
 
             let mut post: Vec<u32> = p.draw.iter().map(|c| c.get()).collect();
             post.sort_unstable();
@@ -7163,7 +7334,7 @@ mod tests {
         // `shuffle`'s canonicalize-under-`deferred_draw_order` branch does,
         // so the physical front matches `pinned_top` before measuring.
         let mut setup_rng = crate::dotnet_rng::Rng::new(1);
-        shuffle(&mut p, &mut setup_rng);
+        shuffle(&mut p, &[], &mut setup_rng);
 
         let mut rng = crate::dotnet_rng::Rng::new(7);
         let before = rng.counter();
@@ -7257,7 +7428,7 @@ mod tests {
         let mut p = deferred_player_with_draw(&[1, 2, 3, 4, 5]);
         pin_top(&mut p, uid(1));
         let mut setup_rng = crate::dotnet_rng::Rng::new(1);
-        shuffle(&mut p, &mut setup_rng);
+        shuffle(&mut p, &[], &mut setup_rng);
 
         let mut rng = crate::dotnet_rng::Rng::new(7);
         let before = rng.counter();
@@ -7288,8 +7459,8 @@ mod tests {
     //
     // Havoc / Cascade / Distilled Chaos / Mayhem / I Am Invincible /
     // ToastyMittens act on the PHYSICAL top of the draw pile. Under a
-    // deferred-order pile the unknown middle is kept uid-sorted, so its
-    // `draw[0]` is a fixed stand-in (the lowest uid), not the top.
+    // deferred-order pile the unknown middle is kept sorted, so its
+    // `draw[0]` is a fixed stand-in (the first in canonical order), not the top.
 
     #[test]
     fn pop_top_card_multi_card_segment_consumes_rng() {
@@ -7520,7 +7691,7 @@ mod tests {
                 "seed {seed}: a sampled pin"
             );
             sampled.insert(top.get());
-            drop_sampled_top_pin(&mut p, top);
+            drop_sampled_top_pin(&mut p, &[], top);
             assert_eq!(p.draw, before.draw, "seed {seed}");
             assert_eq!(p.pinned_top, before.pinned_top, "seed {seed}");
             assert_eq!(p.pinned_bottom, before.pinned_bottom, "seed {seed}");
@@ -7536,13 +7707,13 @@ mod tests {
         let mut p = deferred_player_with_draw(&[3, 1, 2]);
         pin_top(&mut p, uid(3));
         let known = p.clone();
-        drop_sampled_top_pin(&mut p, uid(1));
+        drop_sampled_top_pin(&mut p, &[], uid(1));
         assert_eq!(p, known, "uid 1 is not the pinned top");
         // ... and the clairvoyant pile is never touched.
         let mut q = player_with_draw(&[3, 1, 2]);
         pin_top(&mut q, uid(3));
         let clair = q.clone();
-        drop_sampled_top_pin(&mut q, uid(3));
+        drop_sampled_top_pin(&mut q, &[], uid(3));
         assert_eq!(q, clair, "flag clear: no-op");
     }
 
@@ -7609,7 +7780,7 @@ mod tests {
         let mut p = deferred_player_with_draw(&[5, 3, 1, 4, 2]);
         let mut rng = crate::dotnet_rng::Rng::new(0x00C0_FFEE);
         let before = rng.counter();
-        shuffle(&mut p, &mut rng);
+        shuffle(&mut p, &[], &mut rng);
         assert_eq!(
             p.draw.as_slice(),
             &[uid(1), uid(2), uid(3), uid(4), uid(5)],
@@ -7628,7 +7799,7 @@ mod tests {
         pin_top(&mut p, uid(5));
         pin_bottom(&mut p, uid(2));
         let mut rng = crate::dotnet_rng::Rng::new(0xBEEF);
-        shuffle(&mut p, &mut rng);
+        shuffle(&mut p, &[], &mut rng);
         assert_eq!(p.pinned_top.as_slice(), &[uid(5)]);
         assert_eq!(p.pinned_bottom.as_slice(), &[uid(2)]);
         assert_eq!(p.draw.as_slice(), &[uid(5), uid(1), uid(3), uid(4), uid(2)]);
@@ -7662,7 +7833,7 @@ mod tests {
     #[test]
     fn insert_into_unknown_sorted_preserves_sortedness_no_rng() {
         let mut p = deferred_player_with_draw(&[1, 2, 4, 5]);
-        insert_into_unknown_sorted(&mut p, uid(3));
+        insert_into_unknown_sorted(&mut p, &[], uid(3));
         assert_eq!(
             p.draw.as_slice(),
             &[uid(1), uid(2), uid(3), uid(4), uid(5)],
@@ -7675,7 +7846,7 @@ mod tests {
         let mut p = deferred_player_with_draw(&[5, 2, 4, 1]);
         pin_top(&mut p, uid(5));
         pin_bottom(&mut p, uid(1));
-        insert_into_unknown_sorted(&mut p, uid(3));
+        insert_into_unknown_sorted(&mut p, &[], uid(3));
         assert_eq!(p.pinned_top.as_slice(), &[uid(5)]);
         assert_eq!(p.pinned_bottom.as_slice(), &[uid(1)]);
         assert_eq!(
@@ -7707,7 +7878,7 @@ mod tests {
             "precondition: the pin entry is stale (card gone from draw, pin not swept)"
         );
 
-        insert_into_unknown_sorted(&mut p, uid(3));
+        insert_into_unknown_sorted(&mut p, &[], uid(3));
 
         // No resurrection: uid(5) lives ONLY in play, not back in draw.
         assert!(
@@ -7926,6 +8097,41 @@ mod tests {
             1,
             "other instance state survives"
         );
+    }
+
+    /// Echo Form's `OnUpgrade` is `RemoveKeyword(Ethereal)`, which drops an
+    /// Ethereal `CardCmd.ApplyKeyword` added as well (one `LocalKeywords`
+    /// set, all builds; GH #1907). A card whose upgrade keeps Ethereal keeps
+    /// the applied flag.
+    #[test]
+    fn an_upgrade_that_removes_ethereal_drops_the_applied_one() {
+        let factory = |id, up: bool| {
+            Some(Card {
+                card_id: id,
+                keyword_override: Some(if up && id == CardId::EchoFormCard {
+                    KeywordOverride::NONE
+                } else {
+                    KeywordOverride::ETHEREAL
+                }),
+                ..Card::pod_defaults()
+            })
+        };
+        let mut echo = Card {
+            card_id: CardId::EchoFormCard,
+            card_type: CardType::Power,
+            ..Card::pod_defaults()
+        };
+        echo.set_combat_var(VarKey::EtherealThisCombat, 1);
+        assert!(echo.upgrade_with(factory));
+        assert_eq!(echo.combat_var(VarKey::EtherealThisCombat), 0);
+
+        let mut kept = Card {
+            card_id: CardId::StrikeIronclad,
+            ..Card::pod_defaults()
+        };
+        kept.set_combat_var(VarKey::EtherealThisCombat, 1);
+        assert!(kept.upgrade_with(factory));
+        assert_eq!(kept.combat_var(VarKey::EtherealThisCombat), 1);
     }
 
     /// v0.113 `DowngradeInternal` re-adds `_keywordsAddedFromOutside`: Ghost

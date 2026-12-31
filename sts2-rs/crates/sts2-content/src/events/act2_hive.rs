@@ -88,12 +88,15 @@ fn crystal_sphere_generate_options(state: &RunState, spec: &EventSpec) -> Vec<Ev
 fn crystal_sphere_pay(state: &mut RunState) -> EventOutcome {
     let (mut rng, cost) = crystal_sphere_rng_and_cost(state);
     state.gold = state.gold.saturating_sub(cost).max(0);
-    super::crystal_sphere::play_headless_and_offer(
+    let parked = super::crystal_sphere::play_headless_and_offer(
         state,
         &mut rng,
         CRYSTAL_SPHERE_UNCOVER_DIVINATIONS,
     );
-    EventOutcome::finished(format!("Paid {cost} gold and gazed into the sphere."))
+    sphere_outcome(
+        parked,
+        format!("Paid {cost} gold and gazed into the sphere."),
+    )
 }
 
 /// `PaymentPlan` (`CrystalSphere.cs:74-80`): `AddCurseToDeck<Debt>`, then a
@@ -102,12 +105,29 @@ fn crystal_sphere_debt(state: &mut RunState) -> EventOutcome {
     use sts2_core::cards::CardId;
     let (mut rng, _cost) = crystal_sphere_rng_and_cost(state);
     super::crystal_sphere::add_curse_to_deck(state, CardId::Debt);
-    super::crystal_sphere::play_headless_and_offer(
+    let parked = super::crystal_sphere::play_headless_and_offer(
         state,
         &mut rng,
         CRYSTAL_SPHERE_PAYMENT_PLAN_DIVINATIONS,
     );
-    EventOutcome::finished("Took the Payment Plan and gazed into the sphere.")
+    sphere_outcome(
+        parked,
+        "Took the Payment Plan and gazed into the sphere.".to_string(),
+    )
+}
+
+/// A sphere option's outcome: finished, unless the divination is parked for
+/// the player's clicks (GH #2135); the last click closes the event.
+fn sphere_outcome(parked: bool, description: String) -> EventOutcome {
+    if parked {
+        EventOutcome {
+            finished: false,
+            description,
+            effects: Vec::new(),
+        }
+    } else {
+        EventOutcome::finished(description)
+    }
 }
 
 /// The part of a CrystalSphere option the player can see before taking it:
@@ -1054,14 +1074,13 @@ fn field_of_man_sized_holes_resist(state: &mut RunState) -> EventOutcome {
 }
 
 /// Base `EnchantmentModel.CanEnchant` (PerfectFit has no override): not
-/// Status/Curse, unenchanted, concrete cost (`cost >= 0` folds Unplayable /
-/// X-cost). Mirrors [`super::any_enchantable_deck_card`]'s per-card filter.
+/// Status/Curse, unenchanted, not Unplayable; an X-cost card passes. Mirrors [`super::any_enchantable_deck_card`]'s per-card filter.
 fn field_of_man_can_enchant(c: &sts2_core::cards::Card) -> bool {
     use sts2_core::cards::CardType;
     !matches!(c.card_type, CardType::Status | CardType::Curse)
         && !c.is_quest()
         && c.enchantments.is_empty()
-        && c.base_cost() >= 0
+        && (c.base_cost() >= 0 || c.is_x_cost())
 }
 
 fn field_of_man_sized_holes_enter(state: &mut RunState) -> EventOutcome {
@@ -2356,6 +2375,26 @@ mod tests {
             .enchantments
             .iter()
             .any(|(e, _)| e == EnchantmentId::PerfectFit)));
+    }
+
+    /// The base `CanEnchant` (PerfectFit has no override) accepts an X-cost
+    /// card, so a deck of nothing else still gets its Perfect Fit.
+    #[test]
+    fn field_of_man_sized_holes_enter_enchants_an_x_cost_card() {
+        use sts2_core::cards::{CardId, EnchantmentId};
+        let mut rs = RunState::new();
+        let whirlwind =
+            crate::cards::spec_index::card_pod_from_id(CardId::Whirlwind, false).unwrap();
+        assert!(whirlwind.is_x_cost());
+        rs.master_deck.push(whirlwind);
+        assert!((FIELD_OF_MAN_SIZED_HOLES.is_allowed)(&rs));
+        let _ = (FIELD_OF_MAN_SIZED_HOLES.options[1].handler)(&mut rs);
+        assert_eq!(
+            rs.master_deck[0]
+                .enchantments
+                .get(EnchantmentId::PerfectFit),
+            1
+        );
     }
 
     // ── JungleMazeAdventure ────────────────────────────────────────

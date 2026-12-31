@@ -48,12 +48,31 @@ struct Args {
     /// Workbench-schema run logs; empty disables.
     #[arg(long)]
     workbench_logs: Option<String>,
-    /// Append every raw message from the mod to DIR/requests-<time>.jsonl.
+    /// Append every raw message from the mod to DIR/requests-<time>.jsonl
+    /// (default: `requests/` beside the log dir; earlier sessions are
+    /// gzipped, the newest 30 kept). Replay one with `mod_host_drift.py
+    /// replay` (GH #2214).
     #[arg(long, default_value = "")]
     record_requests: String,
+    /// Do not record the mod's messages.
+    #[arg(long)]
+    no_record_requests: bool,
     /// Instinct's .e2ew weights (default: data/e2e/ under the data root).
     #[arg(long, default_value = "")]
     instinct_weights: String,
+    /// Instinct searches the fight decisions it hesitates at (GH #2150):
+    /// greedy rollouts of its likeliest moves, a better one taken once
+    /// confirmed. Off: the net's pick alone.
+    #[arg(long)]
+    instinct_search: bool,
+    /// With --instinct-search: seconds one decision's search may take; past
+    /// them the net's pick stands.
+    #[arg(long, default_value_t = sts2_advisor::instinct_search::BUDGET_S)]
+    instinct_search_budget_s: f64,
+    /// With --instinct-search: the search's knobs as k=v,... (p_skip,
+    /// p_skip_hard, top_m, worlds, confirm, z, steps, ...).
+    #[arg(long, default_value = "")]
+    instinct_search_opts: String,
     /// Log a pruned companion search tree of SIMS sims with each combat advice.
     #[arg(long, default_value_t = 0)]
     log_search_tree: u32,
@@ -112,6 +131,21 @@ struct Args {
     check: Option<PathBuf>,
 }
 
+/// `--instinct-search` and its knobs; `None` when the search is off.
+fn instinct_search(
+    args: &Args,
+) -> Result<Option<sts2_advisor::instinct_search::SearchOptions>, String> {
+    if !args.instinct_search {
+        return Ok(None);
+    }
+    sts2_advisor::instinct_search::SearchOptions::from_flags(
+        &args.instinct_search_opts,
+        args.instinct_search_budget_s,
+        0,
+    )
+    .map(Some)
+}
+
 fn main() -> ExitCode {
     allocator::never_purge();
     let args = Args::parse();
@@ -132,6 +166,13 @@ fn main() -> ExitCode {
     if let Some(golden) = &args.check {
         return check(golden, &root, log);
     }
+    let instinct_search = match instinct_search(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("--instinct-search: {e}");
+            return ExitCode::from(2);
+        }
+    };
     if let Some(corpus) = &args.replay {
         let opts = ReplayOptions {
             brain: args.brain.clone(),
@@ -140,6 +181,7 @@ fn main() -> ExitCode {
             threads: 1,
             coach: !args.no_coach,
             limit: args.limit,
+            instinct_search: instinct_search.clone(),
         };
         let replies = match replay(corpus, &root, &opts, log) {
             Ok(r) => r,
@@ -327,10 +369,32 @@ fn serve(args: &Args, root: &std::path::Path, log: &sts2_advisor::serve::Logger)
     };
     let weights =
         (!args.instinct_weights.is_empty()).then(|| PathBuf::from(&args.instinct_weights));
+    let instinct_search = match instinct_search(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("--instinct-search: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(o) = &instinct_search {
+        log(
+            LogLevel::Info,
+            "realgame_advisor",
+            &format!(
+                "instinct search: on (p_skip {} / {}, {} + {} worlds, budget {:.1} s)",
+                o.cfg.p_skip,
+                o.cfg.p_skip_hard,
+                o.cfg.worlds,
+                o.cfg.confirm,
+                o.budget.as_secs_f64()
+            ),
+        );
+    }
     let mut advisor = sim_advisor::build_advisor(
         root,
         settings,
         weights,
+        instinct_search,
         Some(workbench_logs.as_str()),
         log.clone(),
     );
@@ -352,14 +416,34 @@ fn serve(args: &Args, root: &std::path::Path, log: &sts2_advisor::serve::Logger)
             &format!("advisor log unavailable ({}): {e}", log_dir.display()),
         ),
     }
-    if !args.record_requests.is_empty() {
-        match RequestRecorder::new(std::path::Path::new(&args.record_requests)) {
+    if !args.no_record_requests {
+        let dir = if args.record_requests.is_empty() {
+            log_dir
+                .parent()
+                .map_or_else(|| log_dir.clone(), std::path::Path::to_path_buf)
+                .join("requests")
+        } else {
+            PathBuf::from(&args.record_requests)
+        };
+        match RequestRecorder::new(&dir) {
             Ok(r) => {
                 log(
                     LogLevel::Info,
                     "realgame_advisor",
                     &format!("recording raw requests to {}", r.path.display()),
                 );
+                let current = r.path.clone();
+                let tidy_log = log.clone();
+                std::thread::spawn(move || {
+                    let kept = sts2_advisor::serve::RECORDED_SESSIONS_KEPT;
+                    if let Err(e) = RequestRecorder::tidy(&dir, &current, kept) {
+                        tidy_log(
+                            LogLevel::Warning,
+                            "realgame_advisor",
+                            &format!("request recorder tidy: {e}"),
+                        );
+                    }
+                });
                 advisor.recorder = Some(r);
             }
             Err(e) => log(

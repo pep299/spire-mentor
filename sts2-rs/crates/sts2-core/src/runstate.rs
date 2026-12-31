@@ -368,6 +368,94 @@ pub struct CardReward {
     /// e.g. Dream Catcher's rest-heal card. `None` rolls as a non-combat
     /// (`CardCreationSource.Other`) base-odds reward.
     pub for_room: Option<RoomType>,
+    /// What a Driftwood reroll of this reward draws (its C#
+    /// `RerollOptions`), or `None` when the engine cannot repeat its draw:
+    /// a slate built without its creation options (Kaleidoscope, Blitz
+    /// wares). Set by the run loop when it rolls the reward, and by an event
+    /// or relic that rolls its own ([`CardReward::with_reroll`], GH #2061);
+    /// see [`CardRerollRecipe`]. GH #1608.
+    pub reroll: Option<CardRerollRecipe>,
+}
+
+/// The draw a Driftwood reroll repeats (GH #1608): C# `CardReward.Reroll`
+/// populates the same reward again from its `RerollOptions`, which for a
+/// reward built from options is that reward's own
+/// `options.WithFlags(IsCardReward)` (`CardReward.cs:111-119`, `Populate`
+/// `:147-171`, v0.111.0), i.e. the same `CardFactory.CreateForReward` roll on
+/// `PlayerRng.Rewards` as its first offer, pity, upgrade rolls and the
+/// card-reward hooks included. Each variant names the run loop's roller for
+/// one kind of card reward. Same in v0.111.0 and v0.113.0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CardRerollRecipe {
+    /// A combat room's own card reward: `ForRoom(player, roomType)
+    /// .WithFlags(IsFromCombat)` (`RewardsSet.cs:233-244`), rolled by
+    /// `ContentCallbacks::generate_card_reward_options`.
+    Room,
+    /// `ForRoom(player, room)` without `IsFromCombat`: Prayer Wheel's
+    /// (`Monster`) and White Star's (`Boss`) extra reward, Dream Catcher's
+    /// rest-site card (`Monster`), rolled by
+    /// `ContentCallbacks::roll_hook_card_reward`.
+    ForRoom(RoomType),
+    /// TheHunt's extra reward, `ForRoom(owner, combatRoom.RoomType)`
+    /// (`TheHunt.cs:47`), rolled by
+    /// `ContentCallbacks::generate_extra_combat_card_reward`.
+    ExtraCombat,
+    /// A non-combat base-odds reward queued as an unrolled sentinel (Lost
+    /// Coffer, Orrery), rolled by
+    /// `ContentCallbacks::generate_noncombat_card_reward_options`.
+    NonCombat,
+    /// An event's or relic's own pre-rolled `CardReward` (`RewardsCmd.
+    /// OfferCustom`), rerolled from the creation options the slate was
+    /// built from, by `ContentCallbacks::roll_event_card_reward` (GH #2061).
+    Event(EventCardRoll),
+}
+
+/// The `CardCreationOptions` an event's or relic's `new CardReward(options,
+/// count, player)` keeps as its `RerollOptions` (`CardReward.cs:115-123`,
+/// v0.114.0; same in v0.111.0 and v0.113.1). Driftwood makes every
+/// `CardReward` of a `RewardsSet` rerollable (`Driftwood.cs:14-25`), the
+/// custom sets of `RewardsCmd.OfferCustom` included, and the reroll
+/// `Populate`s from these options: the same draws as the first offer, then
+/// `TryModifyCardRewardOptions` and `AfterGenerated` again
+/// (`CardReward.cs:154-174`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EventCardRoll {
+    /// BrainLeech Rip (`BrainLeech.cs:56`): `ForNonCombatWithDefaultOdds(
+    /// ColorlessCardPool)` with `NoRarityModification |
+    /// NoCardPoolModifications`, 3 cards: per card one base-odds rarity
+    /// float and one `NextItem` on `PlayerRng.Rewards`, no upgrade roll.
+    Colorless,
+    /// Trial's Nondescript Guilty (`Trial.cs:183`):
+    /// `ForNonCombatWithDefaultOdds(Character.CardPool)`, 3 cards, base
+    /// odds, no upgrade roll, card-pool hooks on.
+    CharacterNoUpgrade,
+    /// Uniform odds within one rarity over `pool`, `count` cards on
+    /// `PlayerRng.Rewards`: Colorful Philosophers (`ColorfulPhilosophers.cs:
+    /// 56-58`: upgrade roll, `NoCardPoolModifications`) and Glass Eye
+    /// (`GlassEye.cs:29`: `ForNonCombatWithUniformOdds`, so `NoUpgradeRoll`,
+    /// card-pool hooks on).
+    UniformRarity {
+        pool: CharacterId,
+        rarity: crate::card_rewards::RewardRarity,
+        count: u8,
+        upgrade_roll: bool,
+        pool_mods: bool,
+    },
+    /// Crystal Sphere's card reward (`CrystalSphereCardReward.cs:50`):
+    /// uniform odds within `rarity` over the owner's pool, upgrade roll, on
+    /// the event's Rng (`WithRngOverride(rng)`), which
+    /// [`RunState::crystal_sphere_reward_rng`] keeps.
+    CrystalSphere {
+        rarity: crate::card_rewards::RewardRarity,
+    },
+    /// The Future of Potions (`TheFutureOfPotions.cs:128-131`):
+    /// `ForNonCombatWithUniformOdds(Character.CardPool, c => c.Rarity ==
+    /// rarity && c.Type == card_type)` with `NoRarityModification |
+    /// NoCardPoolModifications`, 3 cards; `AfterGenerated` upgrades them.
+    FutureOfPotions {
+        rarity: crate::card_rewards::RewardRarity,
+        card_type: crate::cards::CardType,
+    },
 }
 
 impl CardReward {
@@ -379,6 +467,7 @@ impl CardReward {
             upgraded: Vec::new(),
             enchantments: Vec::new(),
             for_room: None,
+            reroll: None,
         }
     }
 
@@ -411,7 +500,16 @@ impl CardReward {
             upgraded: cards.iter().map(|c| c.upgraded).collect(),
             enchantments: cards.iter().map(|c| c.enchantments).collect(),
             for_room: None,
+            reroll: None,
         }
+    }
+
+    /// This reward with the creation options a Driftwood reroll repopulates
+    /// it from (C# `RerollOptions`, GH #2061).
+    #[must_use]
+    pub const fn with_reroll(mut self, roll: EventCardRoll) -> Self {
+        self.reroll = Some(CardRerollRecipe::Event(roll));
+        self
     }
 }
 
@@ -514,6 +612,22 @@ impl PendingCardSelect {
 /// the master deck. Queued on [`RunState::pending_card_grants`]; the run loop
 /// surfaces it as a `card_select` (min `min_pick`, max `pick`) that preempts
 /// the phase, mirroring the `pending_deck_transforms` / `_enchants` deck-op
+/// A Crystal Sphere divination the player is playing cell by cell
+/// ([`RunState::crystal_sphere_screen`], GH #2135). The grid is not stored:
+/// it is rebuilt from the event `Rng` as it stood before the minigame was
+/// built, then the clicks so far are replayed
+/// (`sts2_content::events::crystal_sphere`). Building and clicking draw
+/// nothing else, so the rebuild is exact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingCrystalSphere {
+    /// The event `Rng` right before `new CrystalSphereMinigame(...)`.
+    pub rng: crate::dotnet_rng::Rng,
+    /// `DivinationCount` at the start (3 or 6).
+    pub divinations: u32,
+    /// The clicks so far: cell `(x, y)` and whether the Big tool was used.
+    pub clicks: Vec<(u8, u8, bool)>,
+}
+
 /// selects. Used by `RoomFullOfCheese.Gorge` (exactly 2 of 8 Common cards) and
 /// `SeaGlass` (any 0..=15 of 15). Bead `sts2-rs-gorge-select`.
 #[derive(Clone, Debug, PartialEq)]
@@ -875,6 +989,23 @@ pub struct PendingDeckTransform {
     pub upgrade: bool,
 }
 
+impl PendingDeckTransform {
+    /// Whether `self` and `other` are picks of one select: equal but for
+    /// the read offset of their event-stream roll. C# rolls the N
+    /// transforms of one select off the event's stream in turn (Trial,
+    /// Morphic Grove: `foreach … TransformToRandom(item, base.Rng)`), which
+    /// the queue spells as one entry per read.
+    #[must_use]
+    pub fn same_select(&self, other: &Self) -> bool {
+        let stream = |t: &Self| t.event_stream_roll.map(|(name, _)| name);
+        self.basic_only == other.basic_only
+            && self.fixed_target == other.fixed_target
+            && stream(self) == stream(other)
+            && self.post_hp_loss == other.post_hp_loss
+            && self.upgrade == other.upgrade
+    }
+}
+
 /// One queued interactive deck-enchant pick (see
 /// [`RunState::pending_deck_enchants`]). The pick pool mirrors C#
 /// `EnchantmentModel.CanEnchant` + `Slither.CanEnchant`: deck cards whose
@@ -939,14 +1070,16 @@ pub enum Reward {
     /// from `options` to receive `amount` stacks of `enchantment`.
     /// Bead `sts2-rs-2v8y2`.
     EnchantCards(EnchantCardsReward),
-    /// Card-removal reward — offers the player `count` "remove a card from
-    /// your deck" picks. Mirrors C# `CardRemovalReward` (`RewardType.RemoveCard`),
-    /// whose `OnSelect` runs `DoLocalCardRemoval`. Drained by
-    /// `RunManager::drain_pending_rewards` into
+    /// Card-removal reward — `count` C# `CardRemovalReward`s
+    /// (`RewardType.RemoveCard`), each one "remove a card from your deck"
+    /// pick, whose `OnSelect` runs `RewardSynchronizer.DoUnsyncedCardRemoval`.
+    /// Drained by `RunManager::drain_pending_rewards` into
     /// [`RunState::remove_cards_from_deck`] (which queues `count` interactive
-    /// deck picks, or auto-removes `count` in parity mode). Pushed at combat
-    /// end by `ForbiddenGrimoirePower.AfterCombatEnd` via the `exit_combat`
-    /// bridge. Bead `sts2-rs-nfoh0`.
+    /// deck picks, or auto-removes `count` in parity mode); on a
+    /// [`RunState::reward_screen`] run it is listed as `count` cancelable
+    /// [`ScreenReward::CardRemoval`] rewards instead (GH #2087). Pushed at
+    /// combat end by `ForbiddenGrimoirePower.AfterCombatEnd` via the
+    /// `exit_combat` bridge. Bead `sts2-rs-nfoh0`.
     RemoveCard {
         /// Number of card-removal picks to grant.
         count: u32,
@@ -977,7 +1110,10 @@ pub enum ScreenReward {
     SpecialCard(crate::cards::Card),
     /// `CardReward`: taking it opens the card pick over these options.
     Card(CardReward),
-    /// `CardRemovalReward`: taking it opens `count` deck removals.
+    /// `CardRemovalReward`: taking it opens `count` deck removals (one per
+    /// listed reward, so `1`). The select is cancelable (`Cancelable = true`
+    /// in `DoUnsyncedCardRemoval`): a cancel leaves the reward listed
+    /// (GH #2087).
     CardRemoval(u32),
     /// The treasure chest's relic (`NTreasureRoom`; its skip is
     /// `TreasureRoomRelicSynchronizer.SkipRelicLocally`).
@@ -1055,7 +1191,12 @@ pub enum RestSiteOption {
     },
     /// Duplicate every card carrying the `Clone` enchantment (granted
     /// by `Pael's Growth`).
-    Clone,
+    Clone {
+        /// v0.114.0: whether a Clone-enchanted card is still in the deck
+        /// (`CloneRestSiteOption.IsEnabled`, CloneRestSiteOption.cs:37).
+        /// Always true before v0.114.0, which has no `IsEnabled` override.
+        enabled: bool,
+    },
     /// Hatch the Byrdpip egg (`Byrdoni's Nest` reward).
     Hatch,
     /// v0.113.0: evolve Byrdpip into Byrdine (`EvolveRestSiteOption`),
@@ -1171,16 +1312,11 @@ impl RestSiteOption {
     #[must_use]
     pub fn enabled(&self) -> bool {
         match self {
-            Self::Rest
-            | Self::Dig
-            | Self::Clone
-            | Self::Hatch
-            | Self::Evolve
-            | Self::Kindle
-            | Self::Mend => true,
-            Self::Smith { enabled } | Self::Cook { enabled } | Self::Restore { enabled } => {
-                *enabled
-            }
+            Self::Rest | Self::Dig | Self::Hatch | Self::Evolve | Self::Kindle | Self::Mend => true,
+            Self::Smith { enabled }
+            | Self::Cook { enabled }
+            | Self::Clone { enabled }
+            | Self::Restore { enabled } => *enabled,
             Self::Lift { lifts_done } => *lifts_done < 3,
         }
     }
@@ -1197,7 +1333,7 @@ impl RestSiteOption {
             Self::Dig => "DIG",
             Self::Lift { .. } => "LIFT",
             Self::Cook { .. } => "COOK",
-            Self::Clone => "CLONE",
+            Self::Clone { .. } => "CLONE",
             Self::Hatch => "HATCH",
             Self::Evolve => "EVOLVE",
             Self::Kindle => "KINDLE",
@@ -1738,6 +1874,18 @@ pub struct RunState {
     /// out. Cleared on every room entry.
     pub rest_site_taken: Vec<RestSiteOption>,
 
+    /// The rest-site option list as it stood when the visit's first option
+    /// was picked. C# builds it once per visit (`RestSiteSynchronizer
+    /// .BeginRestSite`, v0.114.0 `RestSiteSynchronizer.cs:91-103`) and a
+    /// `MiniatureTent` pick only removes the chosen entry (`ChooseOption`,
+    /// `:174-215`), so an option gained or lost during the visit (a dug
+    /// Girya's Lift, v0.111.0's second Hatch after Byrdpip turned the eggs
+    /// into Swoops) does not change it. While [`Self::rest_site_taken`] is
+    /// non-empty, [`Self::rest_site_options`] lists this snapshot (with live
+    /// enabled state) minus the taken entries. Empty when no snapshot was
+    /// taken (a reconstructed rest site), which falls back to a rebuild.
+    pub rest_site_offered: Vec<RestSiteOption>,
+
     /// Number of master-deck cards the player still owes an interactive
     /// removal pick for (only ever non-zero when
     /// [`Self::interactive_card_removal`] is set). The run loop offers a
@@ -1981,6 +2129,24 @@ pub struct RunState {
     /// click, so it plays the sweep, and the parity suite pins that.
     pub crystal_sphere_digger: bool,
 
+    /// When `true`, the Crystal Sphere is the player's to play, a cell at a
+    /// time, as the game's screen and the Spire Bench referee offer it
+    /// ([`crate::run_manager::RunAction::CrystalSphereClick`], GH #2135).
+    /// Overrides [`Self::crystal_sphere_digger`]. A per-host flag outside
+    /// [`Self::set_agent_decisions`]: no trained policy has rows for the
+    /// clicks. Default `false`.
+    pub crystal_sphere_screen: bool,
+
+    /// The divination being played on a [`Self::crystal_sphere_screen`] run.
+    /// While set, the clicks are the only actions.
+    pub pending_crystal_sphere: Option<PendingCrystalSphere>,
+
+    /// Rewards an event hands the reward screen already populated and in
+    /// order (the Crystal Sphere's gold, potions and relic, GH #2135), on a
+    /// [`Self::reward_screen`] run. Card rewards still go through
+    /// [`Self::pending_rewards`].
+    pub pending_reward_set: Vec<ScreenReward>,
+
     /// When `true`, an event option whose only effect is to end the run is
     /// not offered (GH #1605). The one such option is Trial's Double Down
     /// (`Trial.cs:121`): it opens the abandon-run confirm and is flagged
@@ -1992,7 +2158,54 @@ pub struct RunState {
     /// exit from the Trial that the e2e net took in 3.1% of its TEST runs.
     /// Default `false` is the parity mode: the headless C# oracle still
     /// shows the option (and no-ops the popup).
+    ///
+    /// The flag also withholds every other option the game flags
+    /// `WillKillPlayer` (`ThatDoesDamage` at `CurrentHp <= damage`,
+    /// `ThatDecreasesMaxHp` at `MaxHp <= loss`) while another enabled option
+    /// survives, for the same reason (GH #1907: Room Full of Cheese's Search
+    /// at 14 HP or less). The predicates live in
+    /// `sts2_content::events::dispatch::option_will_kill_player`. A human
+    /// host keeps those on screen with [`Self::offer_lethal_event_options`].
     pub withhold_abandon_run_options: bool,
+
+    /// When `true`, an agent-mode run still offers the event options the game
+    /// flags `WillKillPlayer` (Room Full of Cheese's Search at 14 HP or less,
+    /// ...), as the game shows them to a human. Trial's Double Down stays
+    /// withheld: the engine cannot abandon the run. A per-host flag outside
+    /// [`Self::set_agent_decisions`], like [`Self::ooc_potion_actions`]: the
+    /// workbench's human play turns it on, and every policy acting on such a
+    /// run still drops those options
+    /// (`sts2_content::events::dispatch::agent_withheld_event_options`), so
+    /// the AI sees what it sees in training. Default `false`.
+    pub offer_lethal_event_options: bool,
+
+    /// When `true`, an agent-mode run still offers Trial's Double Down, as
+    /// the Spire Bench referee (the C# headless host) does: the host no-ops
+    /// the abandon-run popup and finishes the event, and so does the engine
+    /// (`trial_double_down`). Policies still drop it
+    /// (`agent_withheld_event_options`). Only a Rust referee sets it (GH
+    /// #2138). Default `false`.
+    pub offer_abandon_run_options: bool,
+
+    /// When `true`, a card reward taken off the reward screen and then
+    /// skipped stays on the screen, unclaimed, as in the game
+    /// (`CardReward.OnSelect` returns `false` on a skip; GH #2139). Off for
+    /// the hosts whose policies take the screen's rewards in order (the run
+    /// PPO policy would re-open the skipped reward forever). Only a Rust
+    /// referee sets it. Default `false`.
+    pub card_reward_skip_returns: bool,
+
+    /// When `true`, Smith with one upgradable card opens its one-card
+    /// screen, as the game does (`RequireManualConfirmation`; GH #2148).
+    /// Off, the card is upgraded at once, as the headless host auto-picks a
+    /// single option. Only a Rust referee sets it. Default `false`.
+    pub smith_single_card_screen: bool,
+
+    /// When `true`, killing the final boss plays The Architect's dialogue
+    /// (one choice per line, then Proceed) before the run is won, as the
+    /// game does (`TheArchitect.WinRun`; GH #2140). Only a Rust referee
+    /// sets it. Default `false`: the run ends at the kill.
+    pub architect_epilogue: bool,
 
     /// When `true`, the run loop offers the potion belt the way the game's
     /// potion popup does (GH #1606, `NPotionPopup.cs`): out of combat, Use
@@ -2008,6 +2221,25 @@ pub struct RunState {
     /// declared, the workbench's human play); every other trained policy has
     /// no row for them.
     pub ooc_potion_actions: bool,
+
+    /// When `true`, a card reward offers Driftwood's REROLL button
+    /// ([`crate::run_manager::RunAction::RerollCardReward`], GH #1608) while
+    /// the player owns Driftwood: once per reward, the same reward offers a
+    /// new set of cards (`Driftwood.TryModifyRewardsLate` sets `CanReroll`,
+    /// `CardRewardAlternative.Generate` adds the button, `CardReward.Reroll`
+    /// populates again). Default `false` is the parity mode: the parity
+    /// drivers never press the headless C# oracle's button. Like
+    /// [`Self::ooc_potion_actions`] it is a per-host flag, outside
+    /// [`Self::set_agent_decisions`]: no trained policy (run PPO, e2e) has a
+    /// row for the reroll, so their hosts leave it off.
+    pub card_reward_reroll: bool,
+
+    /// The Crystal Sphere event's Rng as its reward set left it: its card
+    /// rewards roll on it (`CrystalSphereCardReward.ToReward` →
+    /// `WithRngOverride(rng)`, `OneOffSynchronizer.OfferCrystalSphereRewards`),
+    /// so a Driftwood reroll of one continues it, and a reroll of the next
+    /// sees that (GH #2061). `None` outside a Crystal Sphere's rewards.
+    pub crystal_sphere_reward_rng: Option<crate::dotnet_rng::Rng>,
 
     /// When `true`, the interactive deck selects behave as the game's select
     /// screens (GH #1619, #1621):
@@ -2564,6 +2796,7 @@ impl Default for RunState {
             elite_combats_this_act: 0,
             interactive_card_removal: false,
             rest_site_taken: Vec::new(),
+            rest_site_offered: Vec::new(),
             pending_deck_removals: 0,
             pending_removal_basic_tag: None,
             pending_removal_paels_tooth: false,
@@ -2590,7 +2823,17 @@ impl Default for RunState {
             direct_event_relic_grant: false,
             crystal_sphere_digger: false,
             withhold_abandon_run_options: false,
+            offer_lethal_event_options: false,
+            offer_abandon_run_options: false,
+            card_reward_skip_returns: false,
+            smith_single_card_screen: false,
+            architect_epilogue: false,
             ooc_potion_actions: false,
+            card_reward_reroll: false,
+            crystal_sphere_reward_rng: None,
+            crystal_sphere_screen: false,
+            pending_crystal_sphere: None,
+            pending_reward_set: Vec::new(),
             deck_select_screens: false,
             deck_select_picked: Vec::new(),
             cook_select_open: false,
@@ -2713,8 +2956,10 @@ impl RunState {
     ///
     /// `interactive_potion_swap` is deliberately NOT part of the bundle: the
     /// hosts disagree on it on purpose (env-gated in the arena / PPO env, off
-    /// in the workbench). Neither is `ooc_potion_actions` (GH #1606): a host
-    /// turns the potion popup on only when its policy has rows for it.
+    /// in the workbench). Neither is `offer_lethal_event_options`, which only
+    /// the workbench's human play sets. Nor is `ooc_potion_actions` (GH #1606): a host
+    /// turns the potion popup on only when its policy has rows for it, and
+    /// the same holds for `card_reward_reroll` (GH #1608).
     pub fn set_agent_decisions(&mut self) {
         self.interactive_card_removal = true;
         self.interactive_card_upgrade = true;
@@ -3259,6 +3504,17 @@ impl RunState {
     /// an event, even if the engine briefly re-enters the same room
     /// type).
     pub fn enter_room(&mut self, room: Room) {
+        self.enter_room_then_hook(room, None);
+    }
+
+    /// [`Self::enter_room`], running `before_hook` once the room is entered
+    /// and before `AfterRoomEntered` fires. The map move binds an event
+    /// room's event there: C# pulls the event (`CreateRoom` →
+    /// `PullNextEvent`, `IsAllowed` included) and builds its first page
+    /// (`EventRoom.EnterInternal` → `BeginEvent`) before the hook, so a
+    /// Maw Bank's 12 gold neither unlocks an option nor admits an event
+    /// (GH #2148).
+    pub fn enter_room_then_hook(&mut self, room: Room, before_hook: Option<fn(&mut Self)>) {
         let room_type = room.room_type;
         // Bead `sts2-rs-2mjei`: when the room carries a map-coord +
         // node-type (i.e. was constructed via `Room::at`), auto-bump
@@ -3276,8 +3532,13 @@ impl RunState {
             let _ = self.add_visited_coord(coord, Some(mpt), Some(room_type));
         }
         self.rest_site_taken.clear();
+        self.rest_site_offered.clear();
+        self.crystal_sphere_reward_rng = None;
         self.current_room = Some(room);
         self.in_ancient_room = false;
+        if let Some(f) = before_hook {
+            f(self);
+        }
         let _ = crate::run_effects::dispatch_after_room_entered(self, room_type);
     }
 
@@ -3297,6 +3558,29 @@ impl RunState {
             Some(RoomType::Event) => self.current_event.is_some(),
             _ => false,
         }
+    }
+
+    /// C# `Map.BossMapPoint.parents.Contains(CurrentMapPoint)`, the test
+    /// Pantograph and Bath Robes run in `AfterRoomEntered`
+    /// (`Pantograph.cs:22`, `BathRobes.cs:41`): the current room's map node
+    /// leads straight into the act boss. `false` in the act-opening
+    /// Ancient's room (C# stands on the new act's start node there), in a
+    /// room with no map node, and with no map.
+    #[must_use]
+    pub fn current_map_point_is_boss_parent(&self) -> bool {
+        if self.in_ancient_room {
+            return false;
+        }
+        let (Some(coord), Some(map)) = (
+            self.current_room.and_then(|r| r.map_coord),
+            self.current_act_map.as_ref(),
+        ) else {
+            return false;
+        };
+        let (Some(&idx), Some(boss)) = (map.grid.get(&coord), map.boss) else {
+            return false;
+        };
+        map.point(boss).parents.contains(&idx)
     }
 
     /// Enter an event room: set [`Self::current_event`] to `event_id`
@@ -3690,10 +3974,12 @@ impl RunState {
     /// through [`crate::run_effects::dispatch_after_max_hp_changed`].
     ///
     /// This is **NOT** `gain_max_hp(-amount)`. C# `CreatureCmd.LoseMaxHp`
-    /// (`MegaCrit.Sts2.Core.Commands/CreatureCmd.cs:600-617`) computes
+    /// (`MegaCrit.Sts2.Core.Commands/CreatureCmd.cs:867-884`) computes
     /// `new_max = max_hp - amount` and only *damages* current HP — by
     /// `current_hp - new_max` — when `new_max < current_hp` (a clamp-down);
-    /// otherwise current HP is left untouched. `gain_max_hp` instead moves
+    /// otherwise current HP is left untouched. Max HP floors at 1, but the
+    /// damage is taken against the unfloored value, so a loss of the whole
+    /// max HP is lethal. `gain_max_hp` instead moves
     /// current HP by the full (negative) delta unconditionally, which
     /// over-subtracts whenever current HP already fit under the new max
     /// (e.g. A2 WearyTraveler's 80% start, where `current < max`). That
@@ -3707,8 +3993,22 @@ impl RunState {
             return;
         }
         let old_max = self.max_hp;
+        // The new max is NOT clamped for the damage: C# damages by
+        // `CurrentHp - newMaxHp` and only then calls
+        // `SetMaxHp(Math.Max(1, newMaxHp))` (CreatureCmd.cs:876-883, every
+        // build), so losing the whole max HP kills instead of leaving 1 HP.
+        // That damage is ordinary `CreatureCmd.Damage` (Unblockable |
+        // Unpowered): Tungsten Rod takes its point off and a death goes
+        // through the Fairy / Lizard Tail, whose heal reads the max HP the
+        // player still has. `lose_hp` does all of that and broadcasts the
+        // HP change itself.
+        let new_max = self.max_hp.saturating_sub(amount);
+        if new_max < self.current_hp {
+            let _ = self.lose_hp(self.current_hp - new_max);
+        }
+        // `SetMaxHpInternal` clamps current HP silently (Creature.cs:494-502).
         let old_current = self.current_hp;
-        self.max_hp = (self.max_hp - amount).max(1);
+        self.max_hp = new_max.max(1);
         if self.current_hp > self.max_hp {
             self.current_hp = self.max_hp;
         }
@@ -4106,6 +4406,58 @@ impl RunState {
     /// is single-player and per-card options have no consumer yet.
     /// Bead `sts2-rs-ekf4j`.
     pub fn rest_site_options(&self) -> Vec<RestSiteOption> {
+        let live = self.build_rest_site_options();
+        let mut options = if self.rest_site_taken.is_empty() || self.rest_site_offered.is_empty() {
+            live
+        } else {
+            // The visit's snapshot (GH #2060), each entry carrying the live
+            // enabled state where the live list still has that kind (C#
+            // reads `IsEnabled` live; Smith, Cook and Lift carry it here).
+            let mut live = live;
+            self.rest_site_offered
+                .iter()
+                .map(|offered| {
+                    live.iter()
+                        .position(|o| std::mem::discriminant(o) == std::mem::discriminant(offered))
+                        .map_or(*offered, |i| live.remove(i))
+                })
+                .collect()
+        };
+        // MiniatureTent's second pick: C# removes only the chosen option
+        // (`RestSiteSynchronizer.cs:210` `options.RemoveAt(optionIndex)`), so
+        // drop ONE matching option per taken entry, not every option of that
+        // kind (taking one of two Hatches leaves the other).
+        for taken in &self.rest_site_taken {
+            if let Some(i) = options
+                .iter()
+                .position(|o| std::mem::discriminant(o) == std::mem::discriminant(taken))
+            {
+                options.remove(i);
+            }
+        }
+        // v0.114.0 `CloneRestSiteOption.IsEnabled` is read live
+        // (`Owner.Deck.Cards.Any(c => c.Enchantment is Clone)`,
+        // CloneRestSiteOption.cs:37), so a Tent visit's snapshotted CLONE is
+        // greyed out once no Clone card is left (GH #2077). v0.111.0 and
+        // v0.113.1 have no `IsEnabled` override: always enabled.
+        if self.game_version >= crate::GameVersion::V0_114_0 {
+            let has_clone = self
+                .master_deck
+                .iter()
+                .any(|c| c.has_enchantment(EnchantmentId::Clone));
+            for option in &mut options {
+                if let RestSiteOption::Clone { enabled } = option {
+                    *enabled = has_clone;
+                }
+            }
+        }
+        options
+    }
+
+    /// The rest-site option list built from the live state (C#
+    /// `RestSiteOption.Generate`): Heal, Smith, the deck cards' options, then
+    /// the relic channel.
+    fn build_rest_site_options(&self) -> Vec<RestSiteOption> {
         let has_upgradable = self.master_deck.iter().any(Card::is_upgradable);
         let mut options = vec![
             RestSiteOption::Rest,
@@ -4126,29 +4478,35 @@ impl RunState {
         // `RunState.IterateHookListeners` (`RunState.cs:123-156`, same in
         // v0.107.1), which queues every deck card (and enchantment) ahead of
         // relics, potions and modifiers. Bead `sts2-rs-RP24`.
-        // The hook runs once per listener with no dedupe, so EACH egg card in
-        // the deck adds its own Hatch option (two eggs: Heal, Smith, Hatch,
-        // Hatch; Ironclad-8178 act2#b1 step 878).
-        for _ in self
-            .master_deck
-            .iter()
-            .filter(|c| c.card_id == crate::cards::CardId::ByrdonisEgg)
-        {
-            options.push(RestSiteOption::Hatch);
-        }
-        let _ = crate::run_effects::dispatch_modify_rest_site_options(self, &mut options);
-        // MiniatureTent's second pick: C# removes only the chosen option
-        // (`RestSiteSynchronizer.cs:210` `options.RemoveAt(optionIndex)`), so
-        // drop ONE matching option per taken entry, not every option of that
-        // kind (taking one of two Hatches leaves the other).
-        for taken in &self.rest_site_taken {
-            if let Some(i) = options
-                .iter()
-                .position(|o| std::mem::discriminant(o) == std::mem::discriminant(taken))
+        // v0.111.0: the hook runs once per listener with no dedupe, so EACH
+        // egg card in the deck adds its own Hatch option (two eggs: Heal,
+        // Smith, Hatch, Hatch; Ironclad-8178 act2#b1 step 878). From v0.113.1
+        // the egg returns early when a Hatch is already listed (v0.113.1 /
+        // v0.114.0 ByrdonisEgg.cs:26), so any number of eggs gives one
+        // (GH #2059).
+        //
+        // From v0.114.0 the `Clone` enchantment adds the Clone option itself
+        // (`Clone.TryModifyRestSiteOptions`, Clone.cs: once, skipped when one
+        // is already there), in the same walk right after its card; Pael's
+        // Growth no longer does.
+        let clone_enchants = self.game_version >= crate::GameVersion::V0_114_0;
+        let one_hatch = self.game_version >= crate::GameVersion::V0_113_0;
+        for card in &self.master_deck {
+            if card.card_id == crate::cards::CardId::ByrdonisEgg
+                && !(one_hatch && options.contains(&RestSiteOption::Hatch))
             {
-                options.remove(i);
+                options.push(RestSiteOption::Hatch);
+            }
+            if clone_enchants
+                && card.has_enchantment(EnchantmentId::Clone)
+                && !options
+                    .iter()
+                    .any(|o| matches!(o, RestSiteOption::Clone { .. }))
+            {
+                options.push(RestSiteOption::Clone { enabled: true });
             }
         }
+        let _ = crate::run_effects::dispatch_modify_rest_site_options(self, &mut options);
         options
     }
 
@@ -4228,7 +4586,7 @@ impl RunState {
                 // not choosing Smith does, and the headless host auto-picks a
                 // single option (`HeadlessCardSelector.GetSelectedCards`), so
                 // every mode keeps the auto-pick.
-                if upgradable.len() == 1 {
+                if upgradable.len() == 1 && !self.smith_single_card_screen {
                     // Auto-resolve single-card case. Mirrors Python
                     // `_can_auto_resolve_deck_choice` when
                     // `len(cards) <= min_count == 1`.
@@ -4328,7 +4686,7 @@ impl RunState {
                 self.obtain_relic(relic);
                 RestSiteActionOutcome::Dug { relic }
             }
-            RestSiteOption::Clone => {
+            RestSiteOption::Clone { .. } => {
                 // C# `CloneRestSiteOption.OnSelect` (`CloneRestSiteOption.cs:41-52`,
                 // same body in v0.107.1 and v0.111.0):
                 //
@@ -6094,7 +6452,53 @@ impl RunState {
             current_hp_delta: -applied,
         };
         let _ = crate::run_effects::dispatch_after_max_hp_changed(self, &ctx);
+        if applied > 0 && self.current_hp == 0 {
+            let _ = self.prevent_out_of_combat_death();
+        }
         applied
+    }
+
+    /// C# `CreatureCmd.KillWithoutCheckingWinCondition` on the player outside
+    /// combat (single player: the guards at v0.114.0 CreatureCmd.cs:714/718
+    /// let it through) asks `Hook.ShouldDie` with no combat state, whose
+    /// listeners are the player's relics and potions (RunState.cs:145-152).
+    /// A Fairy in a Bottle (`ShouldDie`) is used up and heals
+    /// `max(MaxHp * 30%, 1)`; failing that, an unused Lizard Tail
+    /// (`ShouldDieLate`, after every `ShouldDie`) is spent and heals
+    /// `max(1, MaxHp * 50%)` (Hook.cs:2491-2511, FairyInABottle.cs:33-45,
+    /// LizardTail.cs:40-59). Same in every build. The Fairy's out-of-combat
+    /// `OnUse` raises no potion hook that acts outside combat.
+    ///
+    /// Call at 0 HP; returns whether the death was prevented (the run-side
+    /// `current_hp <= 0` checks then see the healed player). GH #2055.
+    pub fn prevent_out_of_combat_death(&mut self) -> bool {
+        if self.current_hp > 0 || self.max_hp <= 0 {
+            return false;
+        }
+        if let Some(slot) = self
+            .potions
+            .iter()
+            .position(|&p| p == crate::potions::PotionKind::FairyInABottle)
+        {
+            let _ = self.remove_potion_from_belt(slot);
+            let _ = self.heal((self.max_hp.saturating_mul(30) / 100).max(1));
+            return true;
+        }
+        // Lizard Tail's `WasUsed` is its run-side counter (1 = spent), the
+        // value the combat bridge seeds and writes back.
+        if self.owns_active_relic(RelicId::LizardTail)
+            && self
+                .relic_counters
+                .get(&RelicId::LizardTail)
+                .copied()
+                .unwrap_or(0)
+                == 0
+        {
+            self.relic_counters.insert(RelicId::LizardTail, 1);
+            let _ = self.heal((self.max_hp.saturating_mul(50) / 100).max(1));
+            return true;
+        }
+        false
     }
 
     /// Take `amount` HP of damage outside of combat. Alias for
@@ -6376,7 +6780,11 @@ impl RunState {
                 }
             })
             .collect();
-        if candidates.is_empty() {
+        // From v0.113.0 `UnstableShuffle` seeds a child `Rng` off one
+        // `NextUnsignedLong` before it looks at the list (v0.113.1
+        // ListExtensions.cs:47), and no caller checks for an empty list, so
+        // an empty candidate list still draws once (GH #2051).
+        if candidates.is_empty() && self.game_version < crate::GameVersion::V0_113_0 {
             return 0;
         }
         // C# `WarPaint.AfterObtained` (`Relics/WarPaint.cs:20-27`):
@@ -6898,6 +7306,10 @@ mod tests {
         assert!(rs.withhold_abandon_run_options);
         // Potion swap and the potion popup are separate, per-host decisions.
         assert!(!rs.ooc_potion_actions);
+        // So is Driftwood's reroll (GH #1608).
+        assert!(!rs.card_reward_reroll);
+        // So is showing a human the lethal event options (the workbench).
+        assert!(!rs.offer_lethal_event_options);
         // Potion swap is a separate, per-host decision.
         assert!(!rs.interactive_potion_swap);
         rs.interactive_card_upgrade = false;
@@ -7819,6 +8231,29 @@ mod tests {
         assert!(rs.pending_choice.is_none());
     }
 
+    /// GH #2148: with `smith_single_card_screen` (a Rust referee), one
+    /// upgradable card still opens the Smith screen, as in the game.
+    #[test]
+    fn do_rest_site_action_smith_single_card_screen_opens_the_choice() {
+        use crate::cards::Card;
+        let mut rs = RunState {
+            smith_single_card_screen: true,
+            ..RunState::default()
+        };
+        rs.master_deck.push(Card {
+            card_id: CardId::Bash,
+            upgraded: false,
+            ..Card::pod_defaults()
+        });
+        let outcome = rs.do_rest_site_action(RestSiteOption::Smith { enabled: true });
+        assert!(matches!(
+            outcome,
+            RestSiteActionOutcome::SmithAwaitingChoice
+        ));
+        assert!(!rs.master_deck[0].upgraded);
+        assert!(rs.pending_choice.is_some());
+    }
+
     /// Bead `sts2-rs-qwp1g`: Smith with multiple upgradable cards
     /// opens the pending_choice slot for the agent to resolve.
     #[test]
@@ -8680,13 +9115,54 @@ mod tests {
         assert_eq!(rs.max_hp, 68);
         assert_eq!(rs.current_hp, 68);
 
-        // max floors at 1.
+        // max floors at 1, but the player does not survive at 1 HP: C#
+        // damages by `CurrentHp - newMaxHp` with the new max UNCLAMPED
+        // (CreatureCmd.cs:876-883), so a loss of the whole max HP kills.
         let mut rs = RunState::new();
         rs.max_hp = 10;
         rs.current_hp = 10;
         rs.lose_max_hp(50);
         assert_eq!(rs.max_hp, 1);
-        assert_eq!(rs.current_hp, 1);
+        assert_eq!(rs.current_hp, 0, "losing every max HP is lethal");
+
+        let mut rs = RunState::new();
+        rs.max_hp = 10;
+        rs.current_hp = 4;
+        rs.lose_max_hp(10);
+        assert_eq!((rs.max_hp, rs.current_hp), (1, 0));
+    }
+
+    /// The HP a max-HP loss takes is ordinary damage (`CreatureCmd.Damage`,
+    /// CreatureCmd.cs:880-883), so it goes through death prevention and
+    /// Tungsten Rod like any other out-of-combat hit, before `SetMaxHp`
+    /// clamps current HP to the new max.
+    #[test]
+    fn lose_max_hp_damage_takes_the_normal_damage_path() {
+        // A Fairy heals 30% of the max HP the player still has when they die
+        // (10 -> 3); the clamp to the new max of 1 follows.
+        let mut rs = RunState::new();
+        rs.max_hp = 10;
+        rs.current_hp = 10;
+        rs.potions.push(crate::potions::PotionKind::FairyInABottle);
+        rs.lose_max_hp(10);
+        assert_eq!((rs.max_hp, rs.current_hp), (1, 1));
+        assert!(rs.potions.is_empty(), "the Fairy was used");
+
+        // Tungsten Rod takes 1 off the 10 damage, so the player lives.
+        let mut rs = RunState::new();
+        rs.max_hp = 10;
+        rs.current_hp = 10;
+        rs.relics.push(crate::RelicId::TungstenRod);
+        rs.lose_max_hp(10);
+        assert_eq!((rs.max_hp, rs.current_hp), (1, 1));
+
+        // And with the Rod a survivable loss still ends at the new max.
+        let mut rs = RunState::new();
+        rs.max_hp = 80;
+        rs.current_hp = 80;
+        rs.relics.push(crate::RelicId::TungstenRod);
+        rs.lose_max_hp(12);
+        assert_eq!((rs.max_hp, rs.current_hp), (68, 68));
     }
 
     /// `RunState::heal(amount)` clamps `current_hp` to `max_hp` and
@@ -9834,6 +10310,75 @@ mod tests {
         c
     }
 
+    /// GH #2055: lethal out-of-combat HP loss asks `Hook.ShouldDie` like a
+    /// combat death: a Fairy in a Bottle (first, `ShouldDie`) heals 30%, an
+    /// unused Lizard Tail (`ShouldDieLate`) 50% (C# oracle, v0.114.0 Dense
+    /// Vegetation Trudge On at 5/80 HP: Fairy 24, Lizard Tail 40).
+    #[test]
+    fn lethal_out_of_combat_hp_loss_runs_death_prevention() {
+        use crate::potions::PotionKind;
+        let fresh = || {
+            let mut rs = RunState::new();
+            rs.max_hp = 80;
+            rs.current_hp = 5;
+            rs
+        };
+        let mut rs = fresh();
+        let _ = rs.lose_hp(8);
+        assert_eq!(rs.current_hp, 0, "no preventer: dead");
+
+        let mut rs = fresh();
+        rs.relics.push(RelicId::LizardTail);
+        let _ = rs.lose_hp(8);
+        assert_eq!(rs.current_hp, 40);
+        assert_eq!(rs.relic_counters.get(&RelicId::LizardTail), Some(&1));
+        rs.current_hp = 5;
+        let _ = rs.lose_hp(8);
+        assert_eq!(rs.current_hp, 0, "a spent Lizard Tail saves no one");
+
+        let mut rs = fresh();
+        rs.relics.push(RelicId::LizardTail);
+        rs.potions.push(PotionKind::FairyInABottle);
+        let _ = rs.lose_hp(8);
+        assert_eq!(rs.current_hp, 24, "the Fairy goes first");
+        assert!(rs.potions.is_empty());
+        assert_eq!(rs.relic_counters.get(&RelicId::LizardTail), None);
+    }
+
+    /// GH #2051: from v0.113.0 `UnstableShuffle` seeds its child `Rng` off one
+    /// `NextUnsignedLong` before looking at the list (v0.113.1
+    /// ListExtensions.cs:47), so War Hammer / Whetstone / War Paint / Sand
+    /// Castle / Fragrant Mushroom with nothing to upgrade still advance
+    /// `NonCombatGeneration` once. v0.111.0's shuffle draws nothing then.
+    #[test]
+    fn upgrade_random_cards_with_no_candidate_still_shuffles_from_v0_113() {
+        for (version, draws) in [
+            (crate::GameVersion::V0_111_0, 0),
+            (crate::GameVersion::V0_113_0, 1),
+            (crate::GameVersion::V0_114_0, 1),
+        ] {
+            let mut rs = RunState::new();
+            rs.game_version = version;
+            rs.rng.game_version = version;
+            rs.master_deck.clear();
+            rs.master_deck.push(mk_deck_card_of_type(
+                crate::cards::CardId::StrikeIronclad,
+                crate::cards::CardType::Attack,
+                true,
+            ));
+            let stream = |rs: &mut RunState| rs.rng.non_combat_or_niche().counter();
+            let before = stream(&mut rs);
+            assert_eq!(rs.upgrade_random_cards_stable(4), 0, "{version:?}");
+            assert_eq!(stream(&mut rs), before + draws, "{version:?}: stable");
+            let before = stream(&mut rs);
+            assert_eq!(
+                rs.upgrade_random_cards_of_type(crate::cards::CardType::Skill, 2),
+                0
+            );
+            assert_eq!(stream(&mut rs), before + draws, "{version:?}: typed");
+        }
+    }
+
     #[test]
     fn upgrade_random_cards_of_type_zero_count_is_noop() {
         let mut rs = RunState::new();
@@ -9937,6 +10482,46 @@ mod tests {
         );
         let any_upgraded = rs.master_deck.iter().any(|c| c.upgraded);
         assert!(!any_upgraded, "no Attack was touched either");
+    }
+
+    /// v0.113.0 `UnstableShuffle` seeds its child `Rng` from one
+    /// `NextUnsignedLong` even for an empty list (ListExtensions.cs:45-47),
+    /// and Whetstone / War Paint / War Hammer / Sand Castle / Fragrant
+    /// Mushroom shuffle their upgradable cards without an emptiness check
+    /// (`Whetstone.cs:22`). So a deck with nothing to upgrade still costs one
+    /// `NonCombatGeneration` draw.
+    #[test]
+    fn upgrade_random_cards_v0113_reads_non_combat_once_with_nothing_upgradable() {
+        let mut rs = RunState {
+            game_version: crate::GameVersion::V0_113_0,
+            rng: crate::run_rng_set::RunRngSet::new_for(crate::GameVersion::V0_113_0, 0x42),
+            ..RunState::default()
+        };
+        rs.master_deck.push(mk_deck_card_of_type(
+            crate::cards::CardId::StrikeIronclad,
+            crate::cards::CardType::Attack,
+            false,
+        ));
+        let mut expected = rs.rng.non_combat_generation.clone();
+        let _ = expected.next_unsigned_long();
+        assert_eq!(
+            rs.upgrade_random_cards_of_type(crate::cards::CardType::Skill, 2),
+            0
+        );
+        assert_eq!(
+            rs.rng.non_combat_generation.counter(),
+            expected.counter(),
+            "Whetstone with no Skill: one draw"
+        );
+        assert_eq!(rs.upgrade_random_cards_stable(1), 1);
+        let _ = expected.next_unsigned_long();
+        assert_eq!(
+            rs.upgrade_random_cards_stable(1),
+            0,
+            "nothing left to upgrade"
+        );
+        let _ = expected.next_unsigned_long();
+        assert_eq!(rs.rng.non_combat_generation.counter(), expected.counter());
     }
 
     #[test]
@@ -10580,6 +11165,7 @@ mod tests {
     #[test]
     fn rest_site_options_offers_one_hatch_per_egg() {
         let mut rs = RunState::new();
+        rs.game_version = crate::GameVersion::V0_111_0;
         for _ in 0..2 {
             let mut egg = Card::pod_defaults();
             egg.card_id = CardId::ByrdonisEgg;
@@ -10595,6 +11181,61 @@ mod tests {
         assert_eq!(hatches(&rs), 2);
         rs.rest_site_taken.push(RestSiteOption::Hatch);
         assert_eq!(hatches(&rs), 1, "taking one Hatch leaves the other");
+    }
+
+    /// GH #2077: v0.114.0 `CloneRestSiteOption.IsEnabled` is live
+    /// (`Deck.Cards.Any(c => c.Enchantment is Clone)`, CloneRestSiteOption.cs:37),
+    /// so a Tent visit's snapshotted CLONE greys out once the last Clone card
+    /// left the deck. Before v0.114.0 the option has no `IsEnabled` override.
+    #[test]
+    fn snapshotted_clone_is_disabled_without_a_clone_card_from_v0_114() {
+        let clone_enabled = |rs: &RunState| {
+            rs.rest_site_options()
+                .iter()
+                .find(|o| o.option_id() == "CLONE")
+                .map(RestSiteOption::enabled)
+        };
+        let mut rs = RunState::new();
+        rs.game_version = crate::GameVersion::V0_114_0;
+        let mut card = Card::pod_defaults();
+        card.card_id = CardId::StrikeIronclad;
+        card.set_enchantment(EnchantmentId::Clone, 1);
+        rs.master_deck.push(card);
+        let offered = rs.rest_site_options();
+        assert_eq!(clone_enabled(&rs), Some(true));
+        rs.rest_site_offered = offered.clone();
+        rs.rest_site_taken.push(RestSiteOption::Rest);
+        rs.master_deck.clear();
+        assert_eq!(clone_enabled(&rs), Some(false), "kept, greyed out");
+
+        // v0.113.0 (Pael's Growth's CLONE): no IsEnabled override.
+        rs.game_version = crate::GameVersion::V0_113_0;
+        assert_eq!(clone_enabled(&rs), Some(true));
+    }
+
+    /// GH #2059: from v0.113.1 `ByrdonisEgg.TryModifyRestSiteOptions` skips
+    /// when a Hatch is already listed (ByrdonisEgg.cs:26), so two eggs give
+    /// one Hatch.
+    #[test]
+    fn rest_site_options_offers_one_hatch_for_many_eggs_from_v0_113() {
+        for version in [crate::GameVersion::V0_113_0, crate::GameVersion::V0_114_0] {
+            let mut rs = RunState::new();
+            rs.game_version = version;
+            for _ in 0..2 {
+                let mut egg = Card::pod_defaults();
+                egg.card_id = CardId::ByrdonisEgg;
+                rs.master_deck.push(egg);
+            }
+            let opts = rs.rest_site_options();
+            assert_eq!(
+                opts.iter()
+                    .filter(|o| matches!(o, RestSiteOption::Hatch))
+                    .count(),
+                1,
+                "{version:?}"
+            );
+            assert_eq!(opts.len(), 3, "{version:?}: Heal, Smith, Hatch");
+        }
     }
 
     /// Bead `sts2-rs-RP24`: selecting `Hatch` obtains the `Byrdpip` relic

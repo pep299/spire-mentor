@@ -35,7 +35,10 @@ from bench_agents.move_infer import MoveTracker
 
 
 def host_answer(
-    obs: dict[str, Any], seq: int, refused: set[tuple[int, str]]
+    obs: dict[str, Any],
+    seq: int,
+    refused: set[tuple[int, str]],
+    memo: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The answer to a screen the plain host settles itself, or None.
 
@@ -45,8 +48,16 @@ def host_answer(
     referee and the keyed control host both show them, so both arms answer
     them here, the same way. ``refused`` holds ``(seq, action json)`` the
     game turned down at this decision.
+
+    ``memo`` (the caller's, one per episode) remembers the card reward this
+    function opened. A card reward the agent skips goes back on the screen,
+    as in the game (GH #2089); the bench then skips it there, so the agent
+    sees each card reward once, as the engine it trained on offers it.
     """
     decision = obs.get("decision")
+    opened = None if memo is None else memo.pop("opened_card", None)
+    if memo is not None and decision == "card_reward" and opened is not None:
+        memo["opened_card"] = opened
     if decision == "potion_swap":
         return {"action": "potion_swap"}
     if decision == "crystal_sphere":
@@ -74,12 +85,16 @@ def host_answer(
 
     rewards = sorted(obs.get("rewards") or [], key=engine_rank)
     for r in rewards:
+        if r.get("type") == "card" and r["index"] == opened:
+            return {"action": "skip_reward", "args": {"reward_index": r["index"]}}
         take = {"action": "take_reward", "args": {"reward_index": r["index"]}}
         if (seq, json.dumps(take, sort_keys=True)) in refused:
             skip = {"action": "skip_reward", "args": {"reward_index": r["index"]}}
             if (seq, json.dumps(skip, sort_keys=True)) not in refused:
                 return skip
             continue
+        if memo is not None and r.get("type") == "card":
+            memo["opened_card"] = r["index"]
         return take
     return {"action": "proceed"}
 
@@ -95,8 +110,10 @@ class _NoProc:
 
 
 class RefereeGame:
-    def __init__(self, bench: SpireBench) -> None:
+    def __init__(self, bench: SpireBench, game_mode: str = "standard") -> None:
         self.bench = bench
+        #: The mode every episode this game starts plays (GH #2153).
+        self.game_mode = game_mode
         self.game_version = bench.info()["game_version"]
         # Called with each screen the bench answers itself (GH #1704).
         self.on_auto: Callable[[dict[str, Any]], None] | None = None
@@ -111,12 +128,15 @@ class RefereeGame:
         self._maps: dict[int, dict[str, Any]] = {}
         self._act: int | None = None
         self._refused: set[tuple[int, str]] = set()
+        self._reward_memo: dict[str, Any] = {}
+        # The decision last shown to the agent, for a ``proceed`` it cannot send.
+        self._last: dict[str, Any] | None = None
 
     # ── Game interface ──────────────────────────────────────────────────────
     def start(self, character: str, *, seed: str = "", ascension: int = 0, **_: Any) -> dict:
         """Starts a referee episode; ``seed`` is ignored (the referee keys it)."""
         self.character, self.ascension = character, ascension
-        (ep,) = self.bench.start(character, ascension)
+        (ep,) = self.bench.start(character, ascension, game_mode=self.game_mode)
         return self._take(ep)
 
     def send(self, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -125,6 +145,13 @@ class RefereeGame:
                 "type": "error",
                 "message": f"not available through the referee: {cmd.get('cmd')}",
             }
+        if cmd["action"] == "proceed" and not self._legal("proceed"):
+            # The session loop answers a refused action with ``proceed``, as
+            # the plain host moves on from an error. The referee refuses it
+            # too, and each refusal counts toward ``max_invalid``: 20 of them
+            # lost the run. The decision stands, so show it again instead.
+            if self._last is not None:
+                return dict(self._last)
         act = {"episode_id": self.episode_id, "seq": self.seq, "action": cmd["action"]}
         if cmd.get("args"):
             act["args"] = cmd["args"]
@@ -163,14 +190,22 @@ class RefereeGame:
             if auto is not None and self.on_auto is not None:
                 self.on_auto(obs)
             if auto is None:
-                return self._enrich(dict(obs))
+                self._last = self._enrich(dict(obs))
+                return dict(self._last)
             act = {"episode_id": self.episode_id, "seq": self.seq, **auto}
             (view,) = self.bench.step([act])
             if "error" in view and view.get("status") == "running":
                 self._refused.add((self.seq, json.dumps(auto, sort_keys=True)))
 
+    def _legal(self, action: str) -> bool:
+        """Whether the decision last shown lists ``action`` (True if it lists none)."""
+        legal = (self._last or {}).get("legal_actions")
+        if not isinstance(legal, list) or not legal:
+            return True
+        return any(isinstance(a, dict) and a.get("action") == action for a in legal)
+
     def _host_answer(self, obs: dict[str, Any]) -> dict[str, Any] | None:
-        return host_answer(obs, self.seq, self._refused)
+        return host_answer(obs, self.seq, self._refused, self._reward_memo)
 
     def _enrich(self, obs: dict[str, Any]) -> dict[str, Any]:
         obs["game_version"] = self.game_version
@@ -186,11 +221,17 @@ class RefereeGame:
         if obs.get("map"):
             self._maps[self._act] = obs["map"]
         combat = obs if decision == "combat_play" else obs.get("combat")
-        if isinstance(combat, dict) and combat.get("enemies"):
+        # A lone boss between forms leaves no living enemy, only its corpse
+        # (GH #1933): the corpse needs its revive move all the same.
+        if isinstance(combat, dict) and (combat.get("enemies") or combat.get("dead_enemies")):
             if self._tracker is None:
                 self._tracker = MoveTracker(self.character, self.ascension, self.game_version)
             combat.setdefault("game_version", self.game_version)
-            for enemy, guess in zip(combat["enemies"], self._tracker.infer(combat), strict=False):
+            alive, dead = self._tracker.infer_board(combat)
+            for enemy, guess in [
+                *zip(combat.get("enemies") or [], alive, strict=False),
+                *zip(combat.get("dead_enemies") or [], dead, strict=False),
+            ]:
                 enemy["move_state"] = guess["move_state"]
                 enemy["ai"] = guess["ai"]
         elif decision not in ("combat_play", "card_select", None):

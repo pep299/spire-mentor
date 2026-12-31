@@ -138,7 +138,12 @@ it. The item's title, tags and dependencies are in
 `packaging/workshop/workshop.json`, its page text in
 `packaging/workshop/description.bbcode`, its preview image in
 `packaging/workshop/image.png` (Steam needs it under 1 MB), and its id in
-`packaging/workshop/mod_id.txt` once the first upload has created it. To
+`packaging/workshop/mod_id.txt` once the first upload has created it.
+Mega Crit reviews every upload against its
+[mod rules](https://megacrit.com/sts2-mod-rules/) before players get it:
+`workshop.ps1 -Status` asks the review service about the last upload
+(uploader 0.3.0 or later; it reads `packaging/workshop/uploaded_content.txt`,
+which `-Upload` writes and you commit). To
 test the subscribed copy, remove `<game>/mods/SpireMentor/` first: the
 game disables a Workshop mod whose id is also in the local mods folder
 (`ModManager.cs:296`).
@@ -317,6 +322,18 @@ a co-op benchmark can flip.
   room, then the map. When the run ends, the mod goes
   back to the mode it was attached from (Off / Coach / Hints); it does not
   start the configured `num_runs`. An attach from Autopilot stays in Autopilot.
+
+## Session recordings
+
+The advisor records every message the mod sends it to
+`%LOCALAPPDATA%\SpireMentor\logs\requests\requests-<UTC time>.jsonl` (GH
+#2214): each board with its combat log, each reported action, each screen
+request. It gzips earlier sessions at startup and keeps the newest 30. The
+files stay on the player's machine; nothing uploads them. With one, a
+developer can replay a live session through the advisor's mirror offline
+(`sts2-pycli/python/mod_host_drift.py replay <file>`) and see each board
+where the mirror drifted, instead of rebuilding the session from card text.
+`--no-record-requests` turns it off; `--record-requests DIR` moves it.
 
 ## Bug reports
 

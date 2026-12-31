@@ -149,6 +149,10 @@ pub use monster_ai::{MonsterAi, WireInstanceState};
 pub mod relics;
 pub use relics::{RelicId, RelicKind};
 
+// GH #1922: what a relic's icon shows (`RelicModel.Status` + the counter
+// drawn while `ShowCounter`), derived from the relic's counters.
+pub mod relic_status;
+
 // Phase 7 (bead sts2-rs-13q P7-6): potion discriminant + POD. Mirrors
 // the `RelicKind`/`Relic` split established by P4-2. Per-potion
 // factories + on-drink dispatch live in `sts2-content::potions`.
@@ -1799,7 +1803,8 @@ pub struct PlayerCombatState {
     /// middle segment of [`Self::draw`] (see
     /// [`crate::cards::unknown_middle_uids`] — everything NOT covered by
     /// [`Self::pinned_top`]/[`Self::pinned_bottom`]) is a CANONICAL
-    /// (uid-ascending sorted) belief-state multiset rather than a concrete
+    /// (sorted by card content, then uid: [`crate::blindfold::canonical_key`])
+    /// belief-state multiset rather than a concrete
     /// materialized order. [`crate::cards::draw`] /
     /// [`crate::cards::draw_signaling`] defer the random CHOICE of which
     /// card is drawn next to draw time (consuming RNG then, instead of at
@@ -2135,22 +2140,6 @@ pub struct PlayerCombatState {
     /// (transient, always reset per card play). Bead `sts2-rs-ph5mx`.
     pub powered_hits_at_card_play_start: u32,
 
-    /// Engine-private scratch: set true by an Attack-type card whose `OnPlay`
-    /// conditionally issues **no** `AttackCommand` (currently only `PactsEnd`
-    /// when its exhaust pile holds < 3 cards — `PactsEnd.cs:30-40` guards
-    /// `DamageCmd.Attack(...).Execute()` behind `CanDealDamage`). C#
-    /// `VigorPower`/`GigantificationPower` latch on `BeforeAttack` and consume
-    /// on `AfterAttack`, both of which only fire when an `AttackCommand`
-    /// actually executes — so a no-command Attack play must NOT consume the
-    /// buff. The `after_card_played` consume gates on `!this` in addition to
-    /// `is_player_attack`. Inverse of the reverted `ph5mx` powered-hit gate: a
-    /// 0-HIT attack card (FlakCannon with no Status cards, X=0 Whirlwind) DOES
-    /// still issue a command and still consumes, so those paths leave this flag
-    /// false. Reset per card play (mirrors
-    /// [`Self::powered_hits_at_card_play_start`]). Not serialized / not hashed.
-    /// Bead `sts2-rs-pacts-no-command`.
-    pub attack_command_suppressed_this_play: bool,
-
     /// Engine-private scratch: the card whose attack first consumed a live
     /// `VigorPower` this play — C# `VigorPower` latches `commandToModify` on
     /// the FIRST powered `AttackCommand` (`BeforeAttack`) and its
@@ -2275,7 +2264,6 @@ impl Clone for PlayerCombatState {
             powered_hits_this_turn,
             powered_hits_by_target_this_turn,
             powered_hits_at_card_play_start,
-            attack_command_suppressed_this_play,
             vigor_latch_card,
             fool,
             generated_cards_this_combat,
@@ -2319,7 +2307,6 @@ impl Clone for PlayerCombatState {
             powered_hits_this_turn: *powered_hits_this_turn,
             powered_hits_by_target_this_turn: clone_copy_sv(powered_hits_by_target_this_turn),
             powered_hits_at_card_play_start: *powered_hits_at_card_play_start,
-            attack_command_suppressed_this_play: *attack_command_suppressed_this_play,
             vigor_latch_card: *vigor_latch_card,
             fool: fool.clone(),
             generated_cards_this_combat: *generated_cards_this_combat,
@@ -2661,7 +2648,8 @@ pub enum ChoiceKind {
     /// headless agent's pick (seed PARITY110 A5: C# entered `card_select` at the
     /// Guards play, Rust stayed in `combat`). Resolved via
     /// [`resolve_transform_in_hand_to_minion_sacrifice`]. Bead
-    /// `sts2-rs-guards-select`.
+    /// `sts2-rs-guards-select`. `EntropyPower`'s turn-start pick reuses this
+    /// kind with [`PostChoiceEffect::TransformToRandom`] (GH #1609).
     TransformInHandToMinionSacrifice,
     /// Pick one card in hand; bump its cost +1 this combat (unless X-cost or
     /// already free below 0) and increment its `BaseReplayCount`. Mirrors C#
@@ -2733,6 +2721,8 @@ pub enum ChoiceKind {
     /// arm reads it to emit `Amount` clones into hand before the draw (C#
     /// `NightmarePower.BeforeHandDraw`, NightmarePower.cs:35-47). Resolved via
     /// [`resolve_clone_chosen_card_next_turn`]. Bead `sts2-rs-nightmare-select`.
+    /// Dual Wield's pick reuses this kind with
+    /// [`PostChoiceEffect::CloneIntoHand`] (GH #1609).
     CloneChosenCardNextTurn,
     /// End-of-turn Well-Laid Plans retain: pick up to `Amount` hand cards
     /// (cards NOT already retaining this turn) to retain for this turn.
@@ -3003,9 +2993,25 @@ pub enum PostChoiceEffect {
     DiscardUnpickedFromDraw,
     /// v0.113.0 KiChant (`KiChant.cs`): its `CardPileCmd.Shuffle` opened a
     /// Stratagem pick, which C# awaits before offering the top `count` draw
-    /// cards, so that offer rides the pick ([`fool::ki_chant_pick`]).
+    /// cards, so that offer rides the pick ([`fool::ki_chant_pick`]). The
+    /// cards that were in the draw pile before the shuffle go back on top
+    /// first ([`fool::ki_chant_return_kept`]): C# does that once `Shuffle`
+    /// returns, after every `AfterShuffle` listener (Biiig Hug's Soot).
     /// GH #1337.
-    KiChantPick(u8),
+    KiChantPick(u8, [Option<CardUid>; 3]),
+    /// Dual Wield (`DualWield.cs`, all builds): put `copies` `CreateClone()`s
+    /// of the picked hand card into the hand (`CardsVar(1)`, +1 upgraded).
+    /// Rides a [`ChoiceKind::CloneChosenCardNextTurn`] pick (Nightmare's
+    /// "which card do you want copies of"), so the frozen choice-kind
+    /// vocabularies of the trained nets stay unchanged; its resolver reads
+    /// this instead of stashing into a Nightmare power. GH #1609.
+    CloneIntoHand(u8),
+    /// `EntropyPower.AfterPlayerTurnStart` (all builds): each picked hand
+    /// card goes through `CardCmd.TransformToRandom`, in pick order. Rides a
+    /// [`ChoiceKind::TransformInHandToMinionSacrifice`] pick (Guards' multi
+    /// hand transform) for the same frozen-vocabulary reason; its resolver
+    /// reads this instead of minting MinionSacrifices. GH #1609.
+    TransformToRandom,
 }
 
 /// A potion's `Hook.AfterPotionUsed` dispatch deferred because the potion's
@@ -3241,9 +3247,10 @@ pub enum DrawThen {
     /// Stoke+: the same, upgraded.
     StokePlus(u8),
     /// FiendFire.cs:36-41: the `DamageCmd.Attack` after its awaited
-    /// exhausts. Packed: the hit count (cards exhausted) in the low nibble,
-    /// the target's `enemy_uids` index in the high nibble.
-    FiendFire(u8),
+    /// exhausts: the target's `enemy_uids` index, then the hit count (cards
+    /// exhausted). A whole byte for the index: `enemy_uids` keeps the dead,
+    /// so a fight that spawns (Fabricator's bots) passes 15 enemies.
+    FiendFire(u8, u8),
     /// FlakCannon.cs:38-45 (v0.111.0): the random-target `DamageCmd.Attack`
     /// after its awaited exhausts; the hit count is the statuses counted
     /// before them.
@@ -3289,7 +3296,7 @@ impl DrawThen {
             self,
             Self::Stoke(_)
                 | Self::StokePlus(_)
-                | Self::FiendFire(_)
+                | Self::FiendFire(..)
                 | Self::FlakCannon(_)
                 | Self::SecondWind(_)
                 | Self::Glowwater
@@ -3865,11 +3872,12 @@ pub enum EndTurnResume {
         stampede_remaining: u32,
     },
     /// Suspended INSIDE `AutoPostPlay`, mid-`SimpletonPower` batch (v0.113.0):
-    /// `remaining` iterations are owed, then everything that follows the
-    /// AutoPostPlay power hooks, as for [`Self::AutoPostPlay`].
+    /// the passes after `played` are owed (the loop re-reads the live
+    /// `Amount`), then everything that follows the AutoPostPlay power hooks,
+    /// as for [`Self::AutoPostPlay`].
     AutoPostPlaySimpleton {
-        /// Simpleton-batch iterations not yet played.
-        remaining: u32,
+        /// Simpleton-batch passes already run.
+        played: u32,
     },
     /// Suspended after the `BeforeTurnEnd` dispatch: only the phase-one tail
     /// (Chains clear, orb passives, phase advance) and the rest of the chain
@@ -4137,6 +4145,11 @@ pub struct TurnEvents {
     /// path. Its only gameplay reader is `RampartPower.AfterSideTurnStart`
     /// (RampartPower.cs:22-30).
     pub taking_extra_turn: bool,
+    /// Pendulum's `TurnsSeen` has ticked in this combat. C# writes its status
+    /// only at the tick (Pendulum.cs:76-89) and resets it at combat end, so
+    /// until the first tick it shows Normal whatever the carried-over count
+    /// (`relic_status`). Combat-wide.
+    pub pendulum_ticked_this_combat: bool,
     /// Count of cards the player has drawn THIS TURN via card effects —
     /// i.e. `CardDrawnEntry`s with `!FromHandDraw` (every draw that is NOT
     /// the turn-start hand draw). C# Necrobinder `DeathMarch.cs`'s
@@ -4165,6 +4178,10 @@ pub struct TurnEvents {
     /// `combat_loop::flush_played_cards_after_choice` sends it to the hand top
     /// once the choice closes. `None` at rest.
     pub feral_claimed_in_play: Option<CardUid>,
+    /// The same hold for a hand-played card whose result location Rebound
+    /// claimed (and whose stack it spent) at play start (GH #1907): the flush
+    /// sends it to the draw top without spending a second stack.
+    pub rebound_claimed_in_play: Option<CardUid>,
     /// v0.113.0 `JugglingPower` Data `cardToClone`: the turn's 3rd Attack,
     /// remembered by `BeforeCardPlayed` and cloned (then cleared) by
     /// `AfterCardPlayed` once that play finishes. Kept apart from the power's
@@ -4323,6 +4340,19 @@ pub struct TurnEvents {
     /// hand draw). Read by the `PaleBlueDot` arm of
     /// [`crate::hooks::modify_hand_draw`]: +Amount draw iff `>= 5`.
     pub card_plays_finished_last_player_turn: u32,
+    /// The player side's [`Self::card_plays_finished_this_turn`], parked when
+    /// the enemy side starts: C# `HappenedThisTurn` also matches `CurrentSide`
+    /// (CombatHistoryEntry.cs:72), so the enemy side counts afresh, while
+    /// `HappenedLastPlayerTurn` keys on the turn number only and so still sums
+    /// both sides into [`Self::card_plays_finished_last_player_turn`] (GH
+    /// #2046). 0 outside an enemy side.
+    pub card_plays_finished_player_side: u32,
+    /// The player side's [`PlayerCombatState::card_plays_started_this_turn`],
+    /// parked when the enemy side starts (C# `HappenedThisTurn` matches
+    /// `CurrentSide`), for Sloth's own counter, which resets only on its
+    /// owner's side (SlothPower.cs:42-48; `combat_loop::
+    /// sloth_card_plays_started`). GH #2080. 0 outside an enemy side.
+    pub card_plays_started_player_side: u32,
     /// Count of `CardDiscardedEntry`s @ Owner == player this turn.
     /// C# `MementoMori.CalculatedDamage` multiplies `ExtraDamage`
     /// by this count. Bumped in
@@ -4603,6 +4633,15 @@ pub struct TurnEvents {
     /// (it finishes first) is not the one cloned. Cleared by the clone and at
     /// each player turn start. `None` at rest.
     pub music_box_card_being_played: Option<CardUid>,
+    /// The Attack plays whose card issued NO `AttackCommand` (Pact's End
+    /// below 3 exhausted cards, an arrow card that shot nothing, Memento
+    /// Mori with no hittable enemy). C# `VigorPower` / `GigantificationPower`
+    /// key `BeforeAttack` / `AfterAttack` on the attack command of each play,
+    /// so such a play neither latches nor spends them, while an Attack it was
+    /// auto-played inside still does. Keyed by card: marked by the card's
+    /// handler, cleared when that card's play starts or an arrow attack of it
+    /// begins, read by its `after_card_played`. Emptied at player turn start.
+    pub no_attack_command_plays: smallvec::SmallVec<[CardUid; 2]>,
     /// Ordered, combat-scoped record of cards played, for the workbench
     /// event log (see [`PlayLogEntry`]). Appended by `combat_loop::play_card`
     /// and `combat_loop::resolve_auto_played_card` ONLY when
@@ -4714,9 +4753,11 @@ impl Clone for TurnEvents {
         let Self {
             extra_turns_taken_this_combat,
             taking_extra_turn,
+            pendulum_ticked_this_combat,
             cards_drawn_by_effect_this_turn,
             extra_card_rewards_this_combat,
             feral_claimed_in_play,
+            rebound_claimed_in_play,
             juggling_card_to_clone,
             after_played_is_auto_play,
             status_cards_drawn_this_turn,
@@ -4738,6 +4779,8 @@ impl Clone for TurnEvents {
             zero_cost_attacks_played_this_turn,
             card_plays_finished_this_turn,
             card_plays_finished_last_player_turn,
+            card_plays_finished_player_side,
+            card_plays_started_player_side,
             cards_discarded_this_turn,
             newly_dead_this_turn,
             deferred_enemy_deaths,
@@ -4771,6 +4814,7 @@ impl Clone for TurnEvents {
             public_block_history,
             pen_nib_attack_to_double,
             music_box_card_being_played,
+            no_attack_command_plays,
             card_play_log,
             record_card_play_log,
             event_log,
@@ -4785,9 +4829,11 @@ impl Clone for TurnEvents {
         Self {
             extra_turns_taken_this_combat: *extra_turns_taken_this_combat,
             taking_extra_turn: *taking_extra_turn,
+            pendulum_ticked_this_combat: *pendulum_ticked_this_combat,
             cards_drawn_by_effect_this_turn: *cards_drawn_by_effect_this_turn,
             extra_card_rewards_this_combat: *extra_card_rewards_this_combat,
             feral_claimed_in_play: *feral_claimed_in_play,
+            rebound_claimed_in_play: *rebound_claimed_in_play,
             juggling_card_to_clone: *juggling_card_to_clone,
             after_played_is_auto_play: *after_played_is_auto_play,
             status_cards_drawn_this_turn: *status_cards_drawn_this_turn,
@@ -4811,6 +4857,8 @@ impl Clone for TurnEvents {
             zero_cost_attacks_played_this_turn: *zero_cost_attacks_played_this_turn,
             card_plays_finished_this_turn: *card_plays_finished_this_turn,
             card_plays_finished_last_player_turn: *card_plays_finished_last_player_turn,
+            card_plays_finished_player_side: *card_plays_finished_player_side,
+            card_plays_started_player_side: *card_plays_started_player_side,
             cards_discarded_this_turn: *cards_discarded_this_turn,
             newly_dead_this_turn: crate::clone_copy_sv(newly_dead_this_turn),
             deferred_enemy_deaths: deferred_enemy_deaths.as_ref().map(crate::clone_copy_sv),
@@ -4844,6 +4892,7 @@ impl Clone for TurnEvents {
             public_block_history: *public_block_history,
             pen_nib_attack_to_double: *pen_nib_attack_to_double,
             music_box_card_being_played: *music_box_card_being_played,
+            no_attack_command_plays: crate::clone_copy_sv(no_attack_command_plays),
             card_play_log: card_play_log.clone(),
             record_card_play_log: *record_card_play_log,
             event_log: event_log.clone(),
@@ -4858,11 +4907,92 @@ impl Clone for TurnEvents {
     }
 }
 
-/// The [`TurnEvents::unmovable_card_block_plays`] tag of a block gain whose
-/// card play has finished: never a live card uid.
+/// The first [`TurnEvents::unmovable_card_block_plays`] tag a finished card
+/// play's block gains take: never a live card uid. Each later finished play
+/// takes the next tag down (`u32::MAX - 1`, …), so the tags also tell the
+/// earlier plays apart (v0.114.0 Unmovable counts plays, not gains).
 pub const UNMOVABLE_EARLIER_PLAY: u32 = u32::MAX;
 
+/// Tags at or above this are finished plays' ([`UNMOVABLE_EARLIER_PLAY`] and
+/// below); card uids stay far under it.
+pub const UNMOVABLE_RETIRED_FLOOR: u32 = u32::MAX - (1 << 24);
+
 impl TurnEvents {
+    /// C# `CardPlayFinished`: `card`'s gains this iteration now belong to an
+    /// earlier `CardPlay` for Unmovable's count, under a tag of their own.
+    #[inline]
+    pub fn retire_unmovable_play(&mut self, card: CardUid) {
+        // Runs on every card play; most turns hold no tagged gain of `card`.
+        let live = card.0.get();
+        if self.unmovable_card_block_plays.contains(&live) {
+            self.retire_unmovable_play_body(live);
+        }
+    }
+
+    #[inline(never)]
+    fn retire_unmovable_play_body(&mut self, live: u32) {
+        let tag = self
+            .unmovable_card_block_plays
+            .iter()
+            .copied()
+            .filter(|&t| t >= UNMOVABLE_RETIRED_FLOOR)
+            .min()
+            .map_or(UNMOVABLE_EARLIER_PLAY, |t| t - 1);
+        for t in &mut self.unmovable_card_block_plays {
+            if *t == live {
+                *t = tag;
+            }
+        }
+    }
+
+    /// C# `UnmovablePower.ModifyBlockMultiplicative`'s `num`: this turn's card
+    /// block gains from a `CardPlay` other than `current`, as
+    /// gains through v0.113 and as distinct plays from v0.114.0
+    /// (`DistinctBy(e => e.CardPlay)`, UnmovablePower.cs:34-36).
+    #[must_use]
+    pub fn unmovable_other_plays(&self, current: u32, distinct_plays: bool) -> i32 {
+        let others = self
+            .unmovable_card_block_plays
+            .iter()
+            .copied()
+            .filter(|&t| t != current);
+        let n = if distinct_plays {
+            let mut seen: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+            for t in others {
+                if !seen.contains(&t) {
+                    seen.push(t);
+                }
+            }
+            seen.len()
+        } else {
+            others.count()
+        };
+        i32::try_from(n).unwrap_or(i32::MAX)
+    }
+
+    /// The finished card plays' block gains this turn, as the oracle's
+    /// `card_block_gains_this_turn` counts them: gains through v0.113,
+    /// distinct plays from v0.114.0.
+    #[must_use]
+    pub fn earlier_card_block_gains(&self, distinct_plays: bool) -> usize {
+        let retired = self
+            .unmovable_card_block_plays
+            .iter()
+            .copied()
+            .filter(|&t| t >= UNMOVABLE_RETIRED_FLOOR);
+        if distinct_plays {
+            let mut seen: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+            for t in retired {
+                if !seen.contains(&t) {
+                    seen.push(t);
+                }
+            }
+            seen.len()
+        } else {
+            retired.count()
+        }
+    }
+
     /// Clear per-turn counters. Combat-wide counters (e.g.
     /// `unblocked_damage_received_this_combat`) are preserved.
     /// Called from `start_player_turn` instead of
@@ -4892,8 +5022,13 @@ impl TurnEvents {
         // BEFORE resetting, so this turn's ModifyHandDraw reads "last player
         // turn" (C# HappenedLastPlayerTurn). reset_per_turn runs at player
         // turn-start, before the hand draw.
-        self.card_plays_finished_last_player_turn = self.card_plays_finished_this_turn;
+        // Both sides of the turn: the enemy side's plays plus the player side's
+        // parked at the enemy turn start (GH #2046).
+        self.card_plays_finished_last_player_turn =
+            std::mem::take(&mut self.card_plays_finished_player_side)
+                .saturating_add(self.card_plays_finished_this_turn);
         self.card_plays_finished_this_turn = 0;
+        self.card_plays_started_player_side = 0;
         self.cards_discarded_this_turn = 0;
         self.newly_dead_this_turn.clear();
         // Bead `sts2-rs-hmxmc` (f933s sub-2): per-turn cap-check
@@ -5971,16 +6106,12 @@ impl CombatState {
             // Always fires here because `gain_max_hp` short-circuits on
             // non-positive `amount`, so `delta > 0` when we reach this.
             let _ = crate::relic_effects::dispatch_after_max_hp_gained(self, &ctx);
-            // C# `RedSkull.AfterCurrentHpChanged` fires on a CURRENT-hp change;
+            // C# `RedSkull.AfterCurrentHpChanged` fires on a CURRENT-hp change
+            // of any creature (RedSkull.cs:59-65, GH #2065);
             // `Creature::gain_max_hp` bumps current HP alongside max, so the
-            // player's current HP moved (`delta > 0`) and the 50% threshold
-            // must be re-probed (mirror of the `creature_heal` re-probe).
-            if is_player
-                && crate::relic_effects::helpers::player_owns_relic(
-                    self,
-                    crate::RelicKind::RedSkull,
-                )
-            {
+            // 50% threshold must be re-probed (mirror of the `creature_heal`
+            // re-probe).
+            if crate::relic_effects::helpers::player_owns_relic(self, crate::RelicKind::RedSkull) {
                 crate::relic_effects::helpers::red_skull_check_hp(self);
             }
         }
@@ -6188,14 +6319,12 @@ impl CombatState {
             // on ownership — `red_skull_check_hp` applies Strength on the
             // low-HP transition unconditionally, so it must NOT run without
             // the relic.
-            if applied > 0
-                && crate::relic_effects::helpers::player_owns_relic(
-                    self,
-                    crate::RelicKind::RedSkull,
-                )
-            {
-                crate::relic_effects::helpers::red_skull_check_hp(self);
-            }
+        }
+        // An enemy's heal re-checks it too: the hook fires for every
+        // creature (RedSkull.cs:59-65, GH #2065), and on `amount > 0` even
+        // when nothing was missing (CreatureCmd.cs:1011-1013).
+        if crate::relic_effects::helpers::player_owns_relic(self, crate::RelicKind::RedSkull) {
+            crate::relic_effects::helpers::red_skull_check_hp(self);
         }
         applied
     }
@@ -6372,10 +6501,17 @@ impl CombatState {
         let Some(c) = self.creatures.iter().find(|c| c.id == uid.0) else {
             return true;
         };
+        // v0.114.0 dropped `PainfulStabsPower`'s death overrides
+        // (`ShouldPowerBeRemovedAfterOwnerDeath`,
+        // `ShouldCreatureBeRemovedFromCombatAfterDeath`): its corpse leaves.
+        let stabs_retain = self.game_version < GameVersion::V0_114_0;
         let retained = c.powers.iter().any(|puid| {
-            self.powers
-                .iter()
-                .any(|p| p.id == puid.0 && p.amount != 0 && RETAIN_CORPSE_POWERS.contains(&p.kind))
+            self.powers.iter().any(|p| {
+                p.id == puid.0
+                    && p.amount != 0
+                    && RETAIN_CORPSE_POWERS.contains(&p.kind)
+                    && (stabs_retain || p.kind != PowerKind::PainfulStabs)
+            })
         });
         !retained
     }
@@ -6692,6 +6828,12 @@ impl CombatState {
         let new_uid = CardUid::new(raw).expect("non-zero uid");
         let mut new_card = new_card;
         new_card.uid = new_uid;
+        // The product is a fresh combat card (`CardCmd.TransformTo` ->
+        // `CardScope.CreateCard`, CardCmd.cs:362; `Transform` sets no
+        // `DeckVersion` on a non-Deck pile, :452-471): Thieving Hopper never
+        // steals it (ThievingHopper.cs:196-197), as on the
+        // `transform_card_in_place` path (GH #2043).
+        crate::card_effects::stamp_generated_in_combat(&mut new_card, self.game_version);
         // v0.111.0 values for a card minted on a v0.107.1-only path (GH #793).
         new_card.normalize_for_version(self.game_version);
         self.cards.push(new_card);
@@ -7694,6 +7836,7 @@ impl CombatState {
         // Melancholy's cost by 1. The damage-kill path goes through
         // `hooks::dispatch_after_death`; this direct kill bypasses it.
         self.reduce_melancholy_cost_on_death();
+        hooks::compost_after_own_side_death(self);
     }
 
     /// Immediately doom-kill every alive enemy whose current HP is at or below
@@ -7787,7 +7930,7 @@ impl CombatState {
     /// `WuppysLoyaltyPower(1)` while it is alive, then
     /// `CreatureCmd.SetMaxHp(pet, max_hp)` and
     /// `CreatureCmd.SetCurrentHp(pet, current_hp)`. A relic at `CurrentHp`
-    /// 0 summons a corpse: `SetCurrentHp` kills it, it stays in the fight
+    /// 0 summons a corpse: through v0.113 `SetCurrentHp` kills it, it stays in the fight
     /// with its power (`ShouldCreatureBeRemovedFromCombatAfterDeath`,
     /// `ShouldPowerBeRemovedAfterOwnerDeath` both false for it), and the
     /// death reaches Melancholy (`Hook.AfterDeath`).
@@ -7805,10 +7948,14 @@ impl CombatState {
             return CreatureUid(c.id);
         }
         let uid = self.restore_wuppy(current_hp, max_hp, 0);
-        if self
-            .creatures
-            .iter()
-            .any(|c| c.id == uid.0 && c.current_hp == 0)
+        // v0.114.0 `Wuppy.SummonPet` writes the HP straight
+        // (`SetCurrentHpInternal`, Wuppy.cs:137-138), so no `Kill` and no
+        // `AfterDeath`: a 0-HP Wuppy enters as a corpse, Melancholy untouched.
+        if self.game_version < GameVersion::V0_114_0
+            && self
+                .creatures
+                .iter()
+                .any(|c| c.id == uid.0 && c.current_hp == 0)
         {
             self.reduce_melancholy_cost_on_death();
         }
@@ -7973,19 +8120,12 @@ impl CombatState {
     /// retains corpses in `enemy_uids` (bead `sts2-rs-c8why`), so this filter
     /// does by hand what C# gets from the removal.
     ///
-    /// # The exception, and why not every summoner should use this
-    ///
+    /// A monster that kills ITSELF during its own move is no exception.
     /// `CreatureCmd`'s removal is guarded by `!monster.IsPerformingMove`
-    /// (`CreatureCmd.cs:525-529`): a monster that kills ITSELF during its own
-    /// move stays in `_enemies`, so its slot is NOT recycled. LivingFog's
-    /// GasBombs die that way — inside their own EXPLODE — which is why
-    /// `living_fog_bloat_effect` counts bombs (dead included) instead of
-    /// calling into these helpers, and why the fight is capped at five bombs
-    /// total rather than five at a time.
-    ///
-    /// So: before putting a summoner on the slot model, check how its spawns
-    /// die. Killed by the player (Two-Tailed Rats, Ovicopter eggs) → slot
-    /// recycles, use these helpers. Self-killed mid-move → it does not.
+    /// (`CreatureCmd.cs:525-529`), but `MonsterModel.PerformMove` removes the
+    /// dead monster once the move is over (`MonsterModel.cs:593-597`), so the
+    /// slot is free by the next summon. LivingFog's GasBombs die that way,
+    /// inside their own EXPLODE, and their slots recycle like any other.
     fn occupied_enemy_slots(&self) -> SmallVec<[u8; 8]> {
         self.enemy_uids
             .iter()
@@ -9095,12 +9235,14 @@ impl CombatState {
             return self.draw_suspending(n, from_hand_draw);
         }
         let hand_len_before = self.player.hand.len();
-        let (moved, shuffles) = crate::cards::draw_signaling_for(
+        let resolved = self.reshuffle_resolved_costs(n);
+        let (moved, shuffles) = crate::cards::draw_signaling_costed(
             &mut self.player,
             n,
             &self.cards,
             &mut self.run_rng.shuffle,
             self.game_version,
+            &resolved,
         );
         // bead sts2-rs-o05r: per-combat cards-drawn counter. Saturate
         // at `u16::MAX` so degenerate infinite-draw scenarios can't alias
@@ -9283,20 +9425,31 @@ impl CombatState {
             })
     }
 
+    /// The player owns a relic with an `AfterShuffle` hook. The batch draw
+    /// path fires no shuffle hooks, so these force the per-card loop, whose
+    /// `ShuffleIfNecessary` runs the relic `after_shuffle` bus. They are all
+    /// of C#'s relic `AfterShuffle` listeners (v0.114.0 decomp): Biiig Hug,
+    /// The Abacus and, from v0.113.0, Whittling Knife. Whittling Knife was
+    /// missing, so a card's draw that reshuffled gave no Aim (random-loadout
+    /// Necrobinder 5001 @67, v0.114.0: Soul's draw, Aim C# 10, Rust 5).
+    fn owns_after_shuffle_relic(&self) -> bool {
+        self.relics.owns(crate::RelicKind::BiiigHug)
+            || self.relics.owns(crate::RelicKind::TheAbacus)
+            || self.relics.owns(crate::RelicKind::WhittlingKnife)
+    }
+
     #[must_use]
     pub(crate) fn per_card_draw_loop_required(&self) -> bool {
         // Perf: every power term below is `player_power_amount(k) > 0` (0
         // when `k` is not in `present_kinds`, a superset of the live kinds)
         // or the Cacophony presence test itself, so with none of these kinds
-        // present only the two relic terms can be true.
+        // present only the relic terms can be true.
         if !crate::hooks::kinds_live(self, crate::hooks::KindGate::PerCardDraw) {
-            return self.relics.owns(crate::RelicKind::BiiigHug)
-                || self.relics.owns(crate::RelicKind::TheAbacus);
+            return self.owns_after_shuffle_relic();
         }
         self.after_shuffle_choice_listener_active()
             || self.player_power_amount(PowerKind::Hellraiser) > 0
-            || self.relics.owns(crate::RelicKind::BiiigHug)
-            || self.relics.owns(crate::RelicKind::TheAbacus)
+            || self.owns_after_shuffle_relic()
             || self.player_power_amount(PowerKind::Pagestorm) > 0
             || self.player_power_amount(PowerKind::Iteration) > 0
             // SpeedsterPower's per-card `AfterCardDrawn` damage can down the
@@ -9413,11 +9566,13 @@ impl CombatState {
             // `sts2-rs-draw-end-reshuffle`.
             if self.player.draw.is_empty() && !crate::combat_loop::combat_is_ending(self) {
                 let perfect_fit_order = self.perfect_fit_listener_order();
-                let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_for(
+                let resolved = self.reshuffle_resolved_costs(1);
+                let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_costed(
                     &mut self.player,
                     &self.cards,
                     &mut self.run_rng.shuffle,
                     self.game_version,
+                    &resolved,
                 );
                 if shuffled {
                     // C# `CardPileCmd.Shuffle` order: StableShuffle →
@@ -10247,11 +10402,13 @@ impl CombatState {
             return false;
         }
         let perfect_fit_order = self.perfect_fit_listener_order();
-        let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_for(
+        let resolved = self.reshuffle_resolved_costs(1);
+        let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_costed(
             &mut self.player,
             &self.cards,
             &mut self.run_rng.shuffle,
             self.game_version,
+            &resolved,
         );
         if shuffled {
             let cards_snapshot: Vec<crate::cards::Card> = self.cards.to_vec();
@@ -10370,6 +10527,10 @@ impl CombatState {
                 );
             }
         }
+
+        // A drawn Shoot card entered the hand in combat: its arrow slot
+        // sticks before the card can go back onto the draw pile.
+        crate::fool::sync_drawn_shoot_slot(self);
 
         // C# `Hook.AfterCardDrawn` (Hook.cs:345-361, v0.107.1 and v0.111.0)
         // runs two passes, each a fresh `IterateCombatHookListeners`: every
@@ -10594,10 +10755,26 @@ impl CombatState {
                     .status_cards_drawn_this_turn
                     .saturating_add(1);
             }
+            let powers_live =
+                crate::hooks::kinds_live(self, crate::hooks::KindGate::AfterCardDrawn);
+            if !powers_live && card_hook_idle {
+                continue;
+            }
+            // C# runs this pass over `IterateCombatHookListeners`, which yields
+            // nothing when it starts with the combat over or ending (Hook.cs:101,
+            // both builds), whatever the card. A kill inside the draw before this
+            // card's pass (The Abacus's reshuffle block feeding Juggernaut, after
+            // which C# still draws the card, CardPileCmd.cs:1040-1064) leaves it
+            // without Confused's cost roll, so the run's `CombatEnergyCosts` stream
+            // does not move (GH #1907, corpus seed 180001550: the next fight's
+            // costs ran one roll ahead).
+            if crate::combat_loop::combat_is_ending(self) {
+                continue;
+            }
             // Perf: `after_card_drawn_walk`'s own no-power-listener branch,
             // taken here without the call (its frame is sized for the power
             // walk). Same test on the same set, then the same card hook.
-            if !crate::hooks::kinds_live(self, crate::hooks::KindGate::AfterCardDrawn) {
+            if !powers_live {
                 if !card_hook_idle {
                     let auto_played = early_auto_played.contains(&uid);
                     self.after_card_drawn_card_listeners(uid, from_hand_draw, auto_played);
@@ -10970,6 +11147,45 @@ impl CombatState {
         let _ = self.after_card_drawn_walk(uid, from_hand_draw, auto_played, after, last);
     }
 
+    /// The [`crate::cards::ResolvedCosts`] of the discard and draw piles for
+    /// a v0.113+ shuffle pre-sort: each card whose C# `EnergyCost
+    /// .GetResolved()` (local modifiers, then the global
+    /// `Hook.ModifyEnergyCostInCombat` listeners, clamped at 0) differs from
+    /// its clamped local cost. Empty before v0.113.0, whose `CompareTo` stops
+    /// at the upgrade level. Parity Ironclad v0.114.0 whole run 3195: of two
+    /// Entangled Shivs under Tangled, the one Expect a Fight left at a local
+    /// -1 resolves to 0 (the hook skips a negative cost) and the other to 1,
+    /// so C# sorts them apart where Rust tied them.
+    pub(crate) fn pile_resolved_costs(&self) -> crate::cards::ResolvedCosts {
+        let mut out = crate::cards::ResolvedCosts::new();
+        if self.game_version < GameVersion::V0_113_0 {
+            return out;
+        }
+        for &uid in self.player.discard.iter().chain(self.player.draw.iter()) {
+            let Some(card) = self.cards.get(uid.get() as usize - 1) else {
+                continue;
+            };
+            if card.is_x_cost() {
+                continue;
+            }
+            let resolved = crate::hooks::effective_card_cost_inst(self, card, uid);
+            if resolved != card.local_cost().max(0) {
+                out.push((uid, resolved));
+            }
+        }
+        out
+    }
+
+    /// [`Self::pile_resolved_costs`] for a draw of `n` cards, which shuffles
+    /// only when the draw pile runs out with cards in the discard pile.
+    pub(crate) fn reshuffle_resolved_costs(&self, n: i32) -> crate::cards::ResolvedCosts {
+        let short = usize::try_from(n).is_ok_and(|n| self.player.draw.len() < n);
+        if !short || self.player.discard.is_empty() {
+            return crate::cards::ResolvedCosts::new();
+        }
+        self.pile_resolved_costs()
+    }
+
     /// Shuffle the player's draw pile in place and fire the
     /// [`AfterShuffleFn`](crate::relic_effects::AfterShuffleFn) relic-bus
     /// channel exactly once.
@@ -10990,11 +11206,13 @@ impl CombatState {
     /// for the `after_shuffle` surface.
     pub fn shuffle_draw_pile(&mut self) {
         let perfect_fit_order = self.perfect_fit_listener_order();
-        crate::cards::shuffle_draw_and_discard_for(
+        let resolved = self.pile_resolved_costs();
+        crate::cards::shuffle_draw_and_discard_costed(
             &mut self.player,
             &self.cards,
             &mut self.run_rng.shuffle,
             self.game_version,
+            &resolved,
         );
         // Bead `sts2-rs-6ynt.11`: enchantment `modify_shuffle_order`
         // channel. Explicit shuffle path (not an auto-reshuffle) —
@@ -11242,11 +11460,13 @@ impl CombatState {
             return false;
         }
         let perfect_fit_order = self.perfect_fit_listener_order();
-        if crate::cards::discard_pile_into_draw_pile_signaling_for(
+        let resolved = self.reshuffle_resolved_costs(1);
+        if crate::cards::discard_pile_into_draw_pile_signaling_costed(
             &mut self.player,
             &self.cards,
             &mut self.run_rng.shuffle,
             self.game_version,
+            &resolved,
         ) {
             // C# `CardPileCmd.Shuffle`: `Hook.ModifyShuffleOrder`, then
             // `Hook.AfterShuffle`.
@@ -11632,6 +11852,15 @@ impl CombatState {
         self.discount_card_cost_on_play(crate::cards::CardId::Pinpoint, usize::MAX);
     }
 
+    /// [`Self::discount_pinpoint_on_skill_played`] limited to the first
+    /// `listeners` cards of the (append-only) arena: the cards that existed
+    /// when this play's `Hook.AfterCardPlayed` snapshotted its listeners. A
+    /// Pinpoint an earlier listener of that hook creates backfills the Skill
+    /// from the tally instead (`Pinpoint.AfterCardEnteredCombat`).
+    pub fn discount_pinpoint_on_skill_played_among(&mut self, listeners: usize) {
+        self.discount_card_cost_on_play(crate::cards::CardId::Pinpoint, listeners);
+    }
+
     /// Randomize the cost of every non-X-cost card in hand to a uniform value
     /// in `0..=3` — C# `SneckoOil.OnUse`'s `foreach` after the draw. For each
     /// hand card with a base cost `>= 0` (`!CostsX`), roll `Rng.CombatEnergyCosts
@@ -11786,10 +12015,10 @@ impl CombatState {
             // Bead `sts2-rs-09x5n` (F2 `HiddenInfoMode::BeliefDraw`,
             // lightspeed `CardPile` port): under a deferred-draw-order pile
             // there is no physical position for a random index to land in
-            // — fold `uid` into the canonical (uid-sorted) unknown segment
+            // — fold `uid` into the canonical (content-sorted) unknown segment
             // instead, consuming no RNG.
             if self.player.deferred_draw_order {
-                crate::cards::insert_into_unknown_sorted(&mut self.player, uid);
+                crate::cards::insert_into_unknown_sorted(&mut self.player, &self.cards, uid);
                 return;
             }
             let len = self.player.draw.len();
@@ -12370,8 +12599,8 @@ fn resume_suspended_end_turn(state: &mut CombatState) -> Option<StepResult> {
         EndTurnResume::AutoPostPlay { stampede_remaining } => Some(
             crate::combat_loop::resume_end_turn_after_auto_post_play(state, stampede_remaining),
         ),
-        EndTurnResume::AutoPostPlaySimpleton { remaining } => Some(
-            crate::combat_loop::resume_end_turn_after_simpleton(state, remaining),
+        EndTurnResume::AutoPostPlaySimpleton { played } => Some(
+            crate::combat_loop::resume_end_turn_after_simpleton(state, played),
         ),
         EndTurnResume::AfterBeforeTurnEnd => Some(
             crate::combat_loop::resume_end_turn_after_before_turn_end(state),
@@ -13585,12 +13814,16 @@ fn resolve_apply_sly_in_hand(state: &mut CombatState, pc: &PendingChoice, select
 }
 
 fn resolve_apply_ethereal_in_hand(state: &mut CombatState, pc: &PendingChoice, selection: &[u8]) {
-    let Some(uid) = selected_card_uid(pc, selection) else {
-        return;
-    };
-    let idx = uid.0.get() as usize - 1;
-    if let Some(card) = state.cards.get_mut(idx) {
-        crate::card_effects::apply_ethereal_keyword(card);
+    // One pick before v0.115.0; the upgraded SculptingStrike of v0.115.0
+    // picks two, and each turns Ethereal (SculptingStrike.cs:37-40).
+    for &sel in selection {
+        let Some(uid) = pc.options.get(usize::from(sel)).and_then(|o| o.card_uid) else {
+            continue;
+        };
+        let idx = uid.0.get() as usize - 1;
+        if let Some(card) = state.cards.get_mut(idx) {
+            crate::card_effects::apply_ethereal_keyword(card);
+        }
     }
 }
 
@@ -13618,20 +13851,29 @@ fn resolve_transform_in_hand_to_minion_strike(
     // that opened this choice is held in the Play pile (its OnPlay is suspended
     // awaiting the select; the deferred Play→Discard flush runs only after the
     // choice resolves), so the Play-pile tail is that very card.
-    let upgraded = state
+    let source = state
         .player
         .play
         .last()
         .map(|u| u.0.get() as usize - 1)
-        .and_then(|i| state.cards.get(i))
-        .is_some_and(|c| c.upgraded);
+        .and_then(|i| state.cards.get(i));
+    let upgraded = source.is_some_and(|c| c.upgraded);
+    // v0.114.0 `Florescence.cs` opens the same single-pick hand transform
+    // (`FromHand(prefs(TransformSelectionPrompt, 1))`) into a TheShot,
+    // upgraded with Florescence; it reuses this kind so the frozen
+    // choice-kind vocabularies stay unchanged.
+    let into = if source.is_some_and(|c| c.card_id == crate::cards::CardId::Florescence) {
+        crate::cards::CardId::TheShot
+    } else {
+        crate::cards::CardId::MinionStrike
+    };
     let Some(factory) = lookup_card_factory() else {
         return;
     };
-    let Some(minion) = factory(crate::cards::CardId::MinionStrike, upgraded) else {
+    let Some(card) = factory(into, upgraded) else {
         return;
     };
-    let _ = state.transform_card(uid, minion);
+    let _ = state.transform_card(uid, card);
 }
 
 /// Resolve a [`ChoiceKind::TransformInHandToMinionSacrifice`] pending choice
@@ -13654,6 +13896,19 @@ fn resolve_transform_in_hand_to_minion_sacrifice(
     pc: &PendingChoice,
     selection: &[u8],
 ) {
+    // Entropy's turn-start pick (GH #1609): `foreach (item in list) await
+    // CardCmd.TransformToRandom(item, …)` (EntropyPower.cs:29-32), in pick
+    // order.
+    if pc.post_effect == Some(PostChoiceEffect::TransformToRandom) {
+        let uids: SmallVec<[CardUid; 8]> = selection
+            .iter()
+            .filter_map(|&i| pc.options.get(usize::from(i))?.card_uid)
+            .collect();
+        for uid in uids {
+            let _ = crate::card_effects::transform_card_to_random(state, uid);
+        }
+        return;
+    }
     // C# upgrades every created MinionSacrifice iff Guards is upgraded. The
     // Guards that opened this choice is held in the Play pile (its OnPlay is
     // suspended awaiting the select; the deferred Play→Discard flush runs only
@@ -13948,6 +14203,11 @@ fn resolve_clone_chosen_card_next_turn(
     let Some(uid) = selected_card_uid(pc, selection) else {
         return;
     };
+    // Dual Wield's pick (GH #1609): its clones go straight into the hand.
+    if let Some(PostChoiceEffect::CloneIntoHand(copies)) = pc.post_effect {
+        state.clone_into_hand(uid, copies);
+        return;
+    }
     // C# `Nightmare.cs:44`: Apply trails the select and precedes SetSelectedCard.
     apply_post_choice_effect(state, pc.post_effect);
     state.set_nightmare_selected_card(uid);
@@ -13990,9 +14250,49 @@ impl CombatState {
     /// A `CreateClone` copy `dst` of `src` inherits `src`'s single-turn Retain,
     /// single-turn Sly and Master Planner Sly (see [`Self::clone_flags_of`];
     /// loadouts Silent 5229 / 5235 v0.111.0: Burning Sticks' copy lost them).
+    /// Mark `card`'s current play as issuing no `AttackCommand`
+    /// ([`TurnEvents::no_attack_command_plays`]).
+    pub fn mark_play_issued_no_attack(&mut self, card: CardUid) {
+        let plays = &mut self.combat_log.no_attack_command_plays;
+        if !plays.contains(&card) {
+            plays.push(card);
+        }
+    }
+
+    /// Drop `card`'s no-`AttackCommand` mark: its play starts afresh, or it
+    /// does run an attack command after all.
+    pub fn clear_play_issued_no_attack(&mut self, card: CardUid) {
+        self.combat_log
+            .no_attack_command_plays
+            .retain(|u| *u != card);
+    }
+
+    /// Whether `card`'s current play issued no `AttackCommand`.
+    #[must_use]
+    pub fn play_issued_no_attack(&self, card: Option<CardUid>) -> bool {
+        card.is_some_and(|c| self.combat_log.no_attack_command_plays.contains(&c))
+    }
+
     pub fn inherit_clone_flags(&mut self, src: CardUid, dst: CardUid) {
         let flags = self.clone_flags_of(src);
         self.apply_clone_flags(dst, flags);
+    }
+
+    /// Dual Wield's body for its pick `src` (`DualWield.cs`, all builds):
+    /// `copies` times `CardPileCmd.AddGeneratedCardToCombat(src.CreateClone(),
+    /// Hand)`; a full hand routes the copy to the discard. Each copy keeps the
+    /// pick's Retain / Sly flags ([`Self::inherit_clone_flags`]).
+    pub fn clone_into_hand(&mut self, src: CardUid, copies: u8) {
+        let Some(idx) = (src.0.get() as usize).checked_sub(1) else {
+            return;
+        };
+        for _ in 0..copies {
+            let Some(template) = self.cards.get(idx).map(crate::cards::Card::create_clone) else {
+                return;
+            };
+            let copy = crate::card_effects::spawn_card_into_hand(self, template);
+            self.inherit_clone_flags(src, copy);
+        }
     }
 
     pub fn set_nightmare_selected_card(&mut self, uid: CardUid) {
@@ -14346,7 +14646,9 @@ fn apply_post_choice_effect(state: &mut CombatState, effect: Option<PostChoiceEf
                 apply_player_power_legacy(state, kind, amount);
             }
         }
-        Some(PostChoiceEffect::KiChantPick(count)) => {
+        Some(PostChoiceEffect::KiChantPick(count, kept)) => {
+            let kept: SmallVec<[CardUid; 3]> = kept.iter().flatten().copied().collect();
+            crate::fool::ki_chant_return_kept(state, &kept);
             crate::fool::ki_chant_pick(state, usize::from(count));
         }
         Some(PostChoiceEffect::ExhaustDrawCardGainStrength {
@@ -16788,7 +17090,12 @@ const LF_SLOW_GATES: u8 = LF_STAR | LF_ANY_ALLY | LF_OWN_GATE;
 /// Same idea as SpireZero kernel's per-spec `unplayable`/`targeted` table.
 const CARD_LEGAL_FLAGS: [u8; 1024] = {
     use crate::cards::CardId;
-    let lists: [&[CardId]; 3] = [CardId::all(), &CardId::V0111_ONLY, &CardId::V0113_ONLY];
+    let lists: [&[CardId]; 4] = [
+        CardId::all(),
+        &CardId::V0111_ONLY,
+        &CardId::V0113_ONLY,
+        &CardId::V0114_ONLY,
+    ];
     let mut flags = [0u8; 1024];
     let mut l = 0;
     while l < lists.len() {
@@ -17051,21 +17358,11 @@ pub(crate) fn push_card_play_actions_with(
     // almost never live.
     // (Single-kind gates use `contains` — one word test — rather than an
     // 8-word `intersects` against a one-kind mask; same absence proof.)
-    let sloth_cap_reached = state.powers.present_kinds().contains(PowerKind::Sloth)
-        && state
-            .player
-            .powers
-            .iter()
-            .find_map(|puid| {
-                state
-                    .powers
-                    .get_by_id(puid.0)
-                    .filter(|p| p.kind == crate::PowerKind::Sloth)
-                    .map(|p| p.amount)
-            })
-            .is_some_and(|amt| {
-                state.count_player_cards_played_this_turn(None) >= amt.max(0) as u32
-            });
+    // Mirror+legacy union: the Knowledge Demon dominion's Sloth sits on the
+    // player creature's mirror list.
+    let sloth_amount = state.player_power_amount(PowerKind::Sloth);
+    let sloth_cap_reached =
+        sloth_amount > 0 && state.count_player_cards_played_this_turn(None) >= sloth_amount as u32;
 
     // Bead `sts2-rs-ybtmu`: mirror the `play_card` ChainsOfBindingPower
     // gate (C# `ChainsOfBindingPower.ShouldPlay`,
@@ -17865,6 +18162,14 @@ mod tests {
         assert_eq!(state.player_power_amount(PowerKind::Juggernaut), 0);
     }
 
+    /// A living player and one living enemy, so the combat is not ending:
+    /// C# runs no `AfterCardDrawn` listener once it is (Hook.cs:101), and a
+    /// bare `CombatState::default()` has neither.
+    fn keep_the_fight_open(state: &mut CombatState) {
+        state.player.current_hp = 80;
+        push_enemy(state, 500, 30);
+    }
+
     /// Bead `sts2-rs-kese5` (f933s sub-1): ChainsOfBindingPower
     /// `AfterCardDrawn` afflicts up to `stacks` newly-drawn player
     /// cards with `Bound` per turn; further draws this turn are
@@ -17897,6 +18202,7 @@ mod tests {
             ai: None,
         });
         state.player.creature_uid = Some(CreatureUid(player_id));
+        keep_the_fight_open(&mut state);
 
         // Push 5 Attack cards into the deck POD with sequential uids
         // 1..=5, then thread them into the player's hand.
@@ -18023,6 +18329,7 @@ mod tests {
             ai: None,
         });
         state.player.creature_uid = Some(CreatureUid(player_id));
+        keep_the_fight_open(&mut state);
 
         // 3 normal cards (cost 1) + 1 X-cost card (cost -1, uid 4).
         for i in 1u32..=3 {
@@ -18132,6 +18439,7 @@ mod tests {
             ai: None,
         });
         state.player.creature_uid = Some(CreatureUid(player_id));
+        keep_the_fight_open(&mut state);
 
         // uid 1: a Strike; uids 2..=5: the four Quest cards (cost -1 Skills).
         state.cards.push(cards::Card {
@@ -18747,6 +19055,7 @@ mod tests {
             ai: None,
         });
         state.player.creature_uid = Some(CreatureUid(player_id));
+        keep_the_fight_open(&mut state);
 
         // uid 1: normal cost-1 Attack — should be rolled
         state.cards.push(cards::Card {
@@ -22861,15 +23170,16 @@ mod tests {
     #[test]
     fn all_card_ids_complete() {
         // `STAR_COST_CARD_BITS` is built from `all()` + `V0111_ONLY` +
-        // `V0113_ONLY`; together they must name every discriminant
-        // `0..=Amnesia` (the last variant) exactly once.
+        // `V0113_ONLY` + `V0114_ONLY`; together they must name every
+        // discriminant `0..=TwinShot` (the last variant) exactly once.
         let ids: Vec<cards::CardId> = cards::CardId::all()
             .iter()
             .chain(&cards::CardId::V0111_ONLY)
             .chain(&cards::CardId::V0113_ONLY)
+            .chain(&cards::CardId::V0114_ONLY)
             .copied()
             .collect();
-        let n = cards::CardId::Amnesia as usize + 1;
+        let n = cards::CardId::TwinShot as usize + 1;
         let mut seen = vec![false; n];
         for id in &ids {
             let d = *id as usize;
@@ -22885,6 +23195,7 @@ mod tests {
             .iter()
             .chain(&cards::CardId::V0111_ONLY)
             .chain(&cards::CardId::V0113_ONLY)
+            .chain(&cards::CardId::V0114_ONLY)
         {
             assert_eq!(card_has_star_cost_bit(id), card_has_star_cost(id), "{id:?}");
         }
@@ -22897,6 +23208,7 @@ mod tests {
             .iter()
             .chain(&cards::CardId::V0111_ONLY)
             .chain(&cards::CardId::V0113_ONLY)
+            .chain(&cards::CardId::V0114_ONLY)
         {
             let f = card_legal_flags(id);
             assert_eq!(f & LF_STAR != 0, card_has_star_cost(id), "{id:?}");
@@ -24543,6 +24855,39 @@ mod tests {
         );
     }
 
+    /// GH #2043: a transform product is a fresh combat card in C#
+    /// (`CardCmd.TransformTo` -> `CardScope.CreateCard`, CardCmd.cs:362, with
+    /// no `DeckVersion`), so Thieving Hopper's steal filter skips it
+    /// (ThievingHopper.cs:196-197). `transform_card` (Charge's 3+ card
+    /// resolver, PrimalForce, Begone, Seance, Compact, the Fool arrows) left
+    /// it looking like a deck card.
+    #[test]
+    fn transform_card_product_is_generated_in_combat() {
+        use crate::cards::{CardId, VarKey, GENERATED_FRESH};
+        let mut state = CombatState::default();
+        state.player.current_hp = 1;
+        let old = CardUid::new(1).expect("non-zero");
+        state.cards.push(Card {
+            uid: old,
+            card_id: CardId::StrikeIronclad,
+            ..Card::pod_defaults()
+        });
+        state.player.draw.push(old);
+        let new_uid = state
+            .transform_card(
+                old,
+                Card {
+                    card_id: CardId::MinionDiveBomb,
+                    ..Card::pod_defaults()
+                },
+            )
+            .expect("transform succeeded");
+        assert_eq!(
+            state.cards[new_uid.0.get() as usize - 1].combat_var(VarKey::GeneratedInCombat),
+            GENERATED_FRESH
+        );
+    }
+
     /// Bead `sts2-rs-c7ak` sentinel: `active_attack` is `None` until
     /// `begin_attack` pushes a frame; `record_attack_hit` appends to
     /// the frame; `end_attack` clears it. Mirrors Python's
@@ -25150,7 +25495,12 @@ mod tests {
         use crate::GameVersion;
 
         const BOTH: &[GameVersion] = &GameVersion::ALL;
-        const V0111: &[GameVersion] = &[GameVersion::V0_111_0, GameVersion::V0_113_0];
+        const V0111: &[GameVersion] = &[
+            GameVersion::V0_111_0,
+            GameVersion::V0_113_0,
+            GameVersion::V0_114_0,
+            GameVersion::V0_115_0,
+        ];
         // C# v0.107.1 / v0.111.0 `Monsters/<Class>.cs` property, apply line.
         let rows: &[(MonsterKind, PowerKind, i32, u8, i32, &[GameVersion])] = &[
             // TerrorEel.cs:39,65 ShriekAmount (ToughEnemies, 75, 70)

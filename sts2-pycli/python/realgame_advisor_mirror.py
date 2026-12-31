@@ -17,8 +17,9 @@ them:
    ``post_effect`` was 60 of 188 power divergences on the v27wr sweep.
 2. **Hidden per-turn counters** (GH #370). ``card_plays_started_this_turn``,
    ``shivs_played_this_turn``, ``generated_cards_this_combat``,
-   ``stars_gained_this_turn``, ``vigor_latch_card``: none is emitted by
-   SpireMentor, so a rebuilt board reads them as 0 forever. Some are legality
+   ``stars_gained_this_turn``, ``vigor_latch_card``: SpireMentor emitted
+   none of them (it has sent ``shivs_played_this_turn`` since
+   spire-mentor#63), so a rebuilt board read them as 0 forever. Some are legality
    gates (``RingingPower.ShouldPlay`` / ``SlothPower.ShouldPlay``), so a stuck
    value changes which actions the search believes exist.
    ``transplant_hidden`` carries them; only a carried mirror has them to carry.
@@ -340,6 +341,12 @@ class AdvisorMirror:
         live = self._core.on_combat_board(wire, state)
         self._flush()
         return self.live if live else None
+
+    def set_advice_target(self, target: Any) -> None:
+        """Remember the last combat advice's board target (``best.target_index``,
+        None for an untargeted one): a play that kills its target reports a
+        null target, which the mirror recovers from it (GH #1918)."""
+        self._core.set_advice_target(target)
 
     def on_world_action(self, msg: dict[str, Any]) -> None:
         """Advance the mirror through an action the world just committed.

@@ -7,7 +7,9 @@ use sts2_core::cards::{CardTag, PileKind};
 use sts2_core::fool;
 use sts2_core::{CardUid, CombatState, CreatureUid, DrawThen, PowerKind};
 
-use super::helpers::{apply_to_player, current_block, current_damage, damage_all_enemies, var};
+use super::helpers::{
+    apply_to_player, current_block, current_damage, damage_all_enemies, v0114, var, var_by,
+};
 
 fn target(t: Option<CreatureUid>, card: &str) -> CreatureUid {
     t.unwrap_or_else(|| panic!("{card}: AnyEnemy-targeted"))
@@ -30,11 +32,24 @@ pub(crate) fn play_cho_limbs(state: &mut CombatState, _t: Option<CreatureUid>) -
 }
 
 /// `HarmonicShield.cs`: `GainBlock(0 + 5 (+2) x MelodiesThisTurn)`, Move.
+/// v0.114.0: `4 (+2) + 4 (+2) x MelodiesThisTurn`.
 pub(crate) fn play_harmonic_shield(
     state: &mut CombatState,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
-    let b = var(state, 5, 7) * fool::melodies_this_turn(state);
+    // v0.115.0 HarmonicShield.cs: `BlockVar(5)` (+2), gained once plus once
+    // per melody held, each its own `GainBlock`.
+    //
+    // [decompiled C# omitted — see the cited path]
+    if super::helpers::v0115(state) {
+        for _ in 0..=fool::melodies_this_turn(state) {
+            let b = current_block(state);
+            let _ = card_effects::gain_block_player(state, b);
+        }
+        return EffectResult::Resolved;
+    }
+    let base = var_by(state, (0, 0), (4, 6));
+    let b = base + var_by(state, (5, 7), (4, 6)) * fool::melodies_this_turn(state);
     let _ = card_effects::gain_block_player(state, b);
     EffectResult::Resolved
 }
@@ -60,7 +75,22 @@ pub(crate) fn play_rhythm_strike(state: &mut CombatState, t: Option<CreatureUid>
 }
 
 /// `SteadyCadence.cs`: attack (10, +3), then `Draw(MelodiesThisTurn)`.
+///
+/// v0.115.0: a Skill with no attack. It draws a card per melody held, then
+/// loses them all.
+///
+/// [decompiled C# omitted — see the cited path]
 pub(crate) fn play_steady_cadence(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+    if super::helpers::v0115(state) {
+        let n = fool::melodies_this_turn(state);
+        if n > 0 {
+            let was_suspended = state.pending_draw_resume.is_some();
+            let _ = sts2_core::cards::draw_via_state(state, n);
+            crate::cards::draw_then::after_draw(state, was_suspended, DrawThen::None);
+        }
+        fool::lose_all_melodies(state);
+        return EffectResult::Resolved;
+    }
     let t = target(t, "SteadyCadence");
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
     let n = fool::melodies_this_turn(state);
@@ -75,7 +105,8 @@ pub(crate) fn play_steady_cadence(state: &mut CombatState, t: Option<CreatureUid
 /// `KiRest.cs`: `EnergyNextTurn` 5 (+1); `RetainHand` 1 once Wah or Cho was
 /// played this turn.
 pub(crate) fn play_ki_rest(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    let e = var(state, 5, 6);
+    // v0.114.0 `KiRest.cs`: `EnergyVar(4)`, +1.
+    let e = var_by(state, (5, 6), (4, 5));
     apply_to_player(state, PowerKind::EnergyNextTurn, e);
     if fool::played_this_turn(state, CardTag::Wah) || fool::played_this_turn(state, CardTag::Cho) {
         apply_to_player(state, PowerKind::RetainHand, 1);
@@ -100,8 +131,11 @@ pub(crate) fn play_wah_blast(state: &mut CombatState, _t: Option<CreatureUid>) -
 }
 
 /// `WahSymphony.cs`: all enemies, `6 + 4 (+2) x` the player's cards (every
-/// combat pile) carrying Wah, Cho or Ki.
+/// combat pile) carrying Wah, Cho or Ki. v0.114.0 counts Cho or Ki only:
+///
+/// [decompiled C# omitted — see the cited path]
 pub(crate) fn play_wah_symphony(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+    let cho_or_ki = v0114(state);
     let p = &state.player;
     let notes = p
         .hand
@@ -110,7 +144,14 @@ pub(crate) fn play_wah_symphony(state: &mut CombatState, _t: Option<CreatureUid>
         .chain(p.discard.iter())
         .chain(p.exhaust.iter())
         .chain(p.play.iter())
-        .filter(|u| state.cards[u.0.get() as usize - 1].tags.has_melody())
+        .filter(|u| {
+            let tags = state.cards[u.0.get() as usize - 1].tags;
+            if cho_or_ki {
+                tags.contains(CardTag::Cho) || tags.contains(CardTag::Ki)
+            } else {
+                tags.has_melody()
+            }
+        })
         .count();
     let n = i32::try_from(notes).unwrap_or(i32::MAX);
     let dmg = 6 + var(state, 4, 6).saturating_mul(n);
@@ -181,37 +222,34 @@ pub(crate) fn play_cho_ki(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 pub(crate) fn play_ki_chant(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     let count = usize::try_from(var(state, 3, 4)).unwrap_or(0);
     let had_choice = state.pending_choice.is_some();
+    let mut kept: SmallVec<[CardUid; 4]> = SmallVec::new();
     if state.player.draw.is_empty() {
         if !state.player.discard.is_empty() {
             state.shuffle_draw_pile();
         }
     } else if state.player.draw.len() < count && !state.player.discard.is_empty() {
-        let already: SmallVec<[CardUid; 4]> = state.player.draw.iter().copied().collect();
+        kept = state.player.draw.iter().copied().collect();
         state.shuffle_draw_pile();
-        for (i, &uid) in already.iter().enumerate() {
-            if let Some(pos) = state.player.draw.iter().position(|&u| u == uid) {
-                state.player.draw.remove(pos);
-                state.player.draw.insert(i, uid);
-            }
-        }
-        for &uid in already.iter().rev() {
-            sts2_core::cards::pin_top(&mut state.player, uid);
-        }
     }
     // The shuffle opened a Stratagem pick: C# awaits it inside
-    // `CardPileCmd.Shuffle`, then goes on. The kept cards are already back
-    // on top (one the pick takes simply leaves the pile, as `c.Pile ==
-    // drawPile` filters it in C#), so only the offer waits for the pick.
-    if !had_choice {
+    // `CardPileCmd.Shuffle`, and Biiig Hug's Soot after it, before the kept
+    // cards go back on top and the offer opens. Both wait for the pick.
+    if !had_choice && kept.len() <= 3 {
         if let Some(pc) = state.pending_choice.as_mut() {
             if pc.post_effect.is_none() {
+                let mut slots = [None; 3];
+                for (slot, &uid) in slots.iter_mut().zip(kept.iter()) {
+                    *slot = Some(uid);
+                }
                 pc.post_effect = Some(sts2_core::PostChoiceEffect::KiChantPick(
                     u8::try_from(count).unwrap_or(u8::MAX),
+                    slots,
                 ));
             }
             return EffectResult::Resolved;
         }
     }
+    sts2_core::fool::ki_chant_return_kept(state, &kept);
     sts2_core::fool::ki_chant_pick(state, count);
     EffectResult::Resolved
 }

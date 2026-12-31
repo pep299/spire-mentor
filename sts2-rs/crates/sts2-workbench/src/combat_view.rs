@@ -246,14 +246,19 @@ pub fn stolen_card(wire: &Value) -> Value {
 /// `_intent`: wire `{kind, amount, times}` -> C# `{type, damage, hits}`,
 /// with the EFFECTIVE telegraph as `damage` and the base kept alongside only
 /// when the two differ. `modifiers` forwarded verbatim.
+///
+/// Only an attack carries `damage`, as on the C# backend (the host writes it
+/// for an `AttackIntent` only; DeathBlow is one). The wire's `amount` on a
+/// Buff / Debuff is the power amount, and as `damage` the board drew it
+/// under the buff icon and the coach read it as "attack 2" (GH #1210: Soul
+/// Fysh's Fade).
 #[must_use]
 pub fn intent(wire: &Value) -> Value {
     let mut out = Map::new();
-    out.insert(
-        "type".into(),
-        wire.get("kind").cloned().unwrap_or(json!("Unknown")),
-    );
-    if let Some(base) = wire.get("amount").filter(|v| !v.is_null()) {
+    let kind = wire.get("kind").cloned().unwrap_or(json!("Unknown"));
+    let attack = matches!(kind.as_str(), Some("Attack" | "DeathBlow"));
+    out.insert("type".into(), kind);
+    if let Some(base) = wire.get("amount").filter(|v| attack && !v.is_null()) {
         let effective = wire
             .get("effective_amount")
             .filter(|v| !v.is_null())
@@ -272,11 +277,40 @@ pub fn intent(wire: &Value) -> Value {
     Value::Object(out)
 }
 
-/// `_power`: display title + registry id + amounts.
+/// `POWER_RENAMES`: engine power ids a later C# build renamed, as
+/// `(engine id, first build, C# id)`. v0.113.0 renamed `AmbergrisPower` to
+/// `ExtraTurnPower`; the engine keeps `AMBERGRIS` on every build, so the view
+/// shows the build's own name (GH #2144). The readers map it back
+/// (`sts2_wire::state_dict::POWER_NAME_ALIASES`).
+pub const POWER_RENAMES: &[(&str, sts2_core::GameVersion, &str)] =
+    &[("AMBERGRIS", sts2_core::GameVersion::V0_113_0, "EXTRA_TURN")];
+
+/// `power_renames`: the [`POWER_RENAMES`] in force on the combat wire's
+/// build (`$.game_version`; absent is v0.107.1), as `(engine id, C# id)`.
 #[must_use]
-pub fn power(wire: &Value) -> Value {
+pub fn power_renames(combat_wire: &Value) -> Vec<(&'static str, &'static str)> {
+    let version = combat_wire
+        .get("game_version")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<sts2_core::GameVersion>().ok())
+        .unwrap_or_default();
+    POWER_RENAMES
+        .iter()
+        .filter(|(_, since, _)| version >= *since)
+        .map(|(engine, _, cs_id)| (*engine, *cs_id))
+        .collect()
+}
+
+/// `_power`: display title + registry id + amounts, the id as `renames`
+/// ([`power_renames`]) names it.
+#[must_use]
+pub fn power(wire: &Value, renames: &[(&str, &str)]) -> Value {
     let amount = wire.get("amount").cloned().unwrap_or(json!(0));
     let raw_name = wire.get("name").and_then(Value::as_str).unwrap_or("");
+    let raw_name = renames
+        .iter()
+        .find(|(engine, _)| *engine == raw_name)
+        .map_or(raw_name, |(_, cs_id)| *cs_id);
     json!({
         "name": power_title(raw_name),
         "id": raw_name,
@@ -389,6 +423,7 @@ pub fn build_combat_view(
         .unwrap_or(0);
 
     let empty = Vec::new();
+    let renames = power_renames(wire);
     let deck = wire.get("deck").cloned().unwrap_or(Value::Null);
     let hand_wire = deck.get("hand").and_then(Value::as_array).unwrap_or(&empty);
     let mut hand = Vec::with_capacity(hand_wire.len());
@@ -480,7 +515,7 @@ pub fn build_combat_view(
                     .and_then(Value::as_array)
                     .unwrap_or(&empty)
                     .iter()
-                    .map(power)
+                    .map(|p| power(p, &renames))
                     .collect(),
             ),
         );
@@ -572,7 +607,7 @@ pub fn build_combat_view(
                 .and_then(Value::as_array)
                 .unwrap_or(&empty)
                 .iter()
-                .map(power)
+                .map(|p| power(p, &renames))
                 .collect(),
         ),
     );
@@ -713,6 +748,35 @@ mod tests {
         assert_eq!(quiver(&cs), Some(json!(["away"])));
     }
 
+    /// GH #2144: v0.113.0 renamed `AmbergrisPower` to `ExtraTurnPower`, so
+    /// the view shows `EXTRA_TURN` / "Extra Turn" there and keeps
+    /// `AMBERGRIS` on older builds, as `rust_game._power` does.
+    #[test]
+    fn the_extra_turn_power_takes_its_builds_name() {
+        let view_on = |version: Option<&str>| {
+            let mut wire = json!({
+                "player": {"energy": 3, "powers": [{"name": "AMBERGRIS", "amount": 1}]},
+                "deck": {"hand": []},
+                "encounter": [],
+            });
+            if let Some(v) = version {
+                wire["game_version"] = json!(v);
+            }
+            build_combat_view(&wire, "Ironclad", &[], &[], &[])["player_powers"][0].clone()
+        };
+        for v in ["v0.113.0", "v0.114.0"] {
+            let p = view_on(Some(v));
+            assert_eq!(p["id"], "EXTRA_TURN", "{v}");
+            assert_eq!(p["name"], "Extra Turn", "{v}");
+            assert_eq!(p["amount"], 1, "{v}");
+        }
+        for v in [None, Some("v0.111.0")] {
+            let p = view_on(v);
+            assert_eq!(p["id"], "AMBERGRIS", "{v:?}");
+            assert_eq!(p["name"], "Ambergris", "{v:?}");
+        }
+    }
+
     #[test]
     fn impaled_arrow_counts_reach_the_view() {
         // Format 1; three slots (Away, Retrieved, Destroyed); enemy 1 holds
@@ -742,6 +806,17 @@ mod tests {
         assert_eq!(v, json!({"type": "Attack", "damage": 6}));
         let v = intent(&json!({"kind": "Buff"}));
         assert_eq!(v, json!({"type": "Buff"}));
+    }
+
+    /// GH #1210: a Buff's or Debuff's `amount` is no damage.
+    #[test]
+    fn intent_gives_damage_to_attacks_only() {
+        for kind in ["Buff", "Debuff"] {
+            let v = intent(&json!({"kind": kind, "amount": 2}));
+            assert_eq!(v, json!({"type": kind}), "{kind}");
+        }
+        let v = intent(&json!({"kind": "DeathBlow", "amount": 30}));
+        assert_eq!(v, json!({"type": "DeathBlow", "damage": 30}));
     }
 
     #[test]

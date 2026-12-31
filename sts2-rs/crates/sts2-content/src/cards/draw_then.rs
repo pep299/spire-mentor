@@ -44,7 +44,7 @@ pub fn run(state: &mut CombatState, tail: DrawThen) {
         }
         DrawThen::Stoke(_)
         | DrawThen::StokePlus(_)
-        | DrawThen::FiendFire(_)
+        | DrawThen::FiendFire(..)
         | DrawThen::FlakCannon(_)
         | DrawThen::SecondWind(_)
         | DrawThen::Glowwater
@@ -84,7 +84,9 @@ fn after_exhaust_loop(state: &mut CombatState, tail: DrawThen) {
                 .map_or(matches!(tail, DrawThen::StokePlus(_)), |c| c.upgraded);
             super::ironclad::stoke::generate_stoke_cards(state, count, upgraded);
         }
-        DrawThen::FiendFire(packed) => super::ironclad::fiend_fire::fiend_fire_hits(state, packed),
+        DrawThen::FiendFire(idx, count) => {
+            super::ironclad::fiend_fire::fiend_fire_hits(state, idx, count);
+        }
         DrawThen::FlakCannon(hits) => super::defect::flak_cannon::flak_cannon_hits(state, hits),
         DrawThen::ExhaustSelectedThenStrength(n) if n > 0 => {
             super::ironclad::helpers::apply_power_to_player(
@@ -120,7 +122,7 @@ fn exhaust_one(state: &mut CombatState, uid: CardUid, tail: DrawThen) {
         tail,
         DrawThen::Stoke(_)
             | DrawThen::StokePlus(_)
-            | DrawThen::FiendFire(_)
+            | DrawThen::FiendFire(..)
             | DrawThen::SecondWind(_)
     );
     if hand_path && state.player.hand.contains(&uid) {
